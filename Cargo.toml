@@ -7,14 +7,28 @@ authors = ["wist Dev Team"]
 description = "灯塔服务控制面（wist-light 套件）：多租户暴露面可达性探测登记、agent mTLS 认领、TCP IPv4 探测与结果"
 readme = "README.md"
 
+# 默认把 PG 持久化编进去；只做契约测试 / 本地联调用 `--no-default-features`（内存账本）。
+[features]
+default = ["pg"]
+pg = ["dep:sqlx"]
+
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 env_logger = "0.11"
 getrandom = "0.3"
 hex = "0.4"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 log = "0.4"
+# `${SEC_...}` 展开：与 wist-hub / wist-evidence / wist-center 同一套口径。
+orion-sec = "0.7"
+orion-variate = "0.14"
+# mTLS：多租户 agent CA 信任锚 + center 服务证书。
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -24,9 +38,22 @@ tokio = { version = "1", features = [
     "net",
     "signal",
     "time",
+    "sync",
 ] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 toml = "1.1"
+tower = { version = "0.5", features = ["util"] }
+x509-parser = "0.16"
+
+sqlx = { version = "0.9", optional = true, default-features = false, features = [
+    "runtime-tokio",
+    "postgres",
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
+rcgen = { version = "0.13", features = ["pem"] }

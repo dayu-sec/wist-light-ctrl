@@ -42,7 +42,7 @@ pub struct RegisterTaskRequest {
     pub ttl_seconds: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RegisterTaskResponse {
     pub probe_id: String,
     pub token: String,

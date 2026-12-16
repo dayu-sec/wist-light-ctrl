@@ -4,25 +4,22 @@
 //! - center：`POST /api/v1/center/probe-tasks`、`POST /api/v1/center/probe-tasks/{probe_id}/revoke`
 //! - agent：`POST /api/v1/agent/probe-tasks:claim`
 //!
-//! 身份头说明（骨架阶段）：当前按 P0 的「可信 TLS/Ingress 注入身份头」口径读取：
-//! - center：`x-light-tenant` + `x-light-scopes: probe:write`
-//! - agent：`x-light-agent-tenant` / `x-light-agent-env` / `x-light-agent-id`
-//!
-//! 后续按设计文档替换/mTLS 验链：
-//! - center：服务证书 + 租户范围；
-//! - agent：既有 agent CA 链 + URI SAN，核对登记对象 == 认领人。
+//! 身份来自 TLS 层注入的请求扩展（`CenterIdentity` / `AgentIdentity`，由 mTLS 验链后
+//! 从客户端证书 URI SAN 解析写入）。**不读任何请求头里的自述身份**。
+//! center 的租户范围与 scope 由部署侧登记表（`[identity.centers]`）决定。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Extension, Path, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde_json::{Value, json};
 
+use crate::identity::{AgentIdentity, CenterIdentity, CenterRegistry};
 use crate::model::{ClaimRequest, ProbeResult, RegisterTaskRequest, RegisterTaskResponse};
 use crate::service::{Service, ServiceError};
 
@@ -31,16 +28,31 @@ pub struct AppState {
     pub service: Arc<Service>,
     pub vantage_id: String,
     pub version: &'static str,
+    pub centers: Arc<CenterRegistry>,
 }
 
 impl AppState {
-    pub fn new(service: Arc<Service>, vantage_id: String, version: &'static str) -> Self {
+    pub fn new(
+        service: Arc<Service>,
+        vantage_id: String,
+        version: &'static str,
+        centers: CenterRegistry,
+    ) -> Self {
         Self {
             service,
             vantage_id,
             version,
+            centers: Arc::new(centers),
         }
     }
+}
+
+/// 仅探活路由（明文独立监听用；不暴露任何业务 API）。
+pub fn health_router(state: AppState) -> Router {
+    Router::new()
+        .route("/livez", get(livez))
+        .route("/healthz", get(healthz))
+        .with_state(state)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -78,75 +90,81 @@ struct AgentContext {
     agent_id: String,
 }
 
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn center_context(headers: &HeaderMap) -> Result<CenterContext, ApiError> {
-    let tenant_id = header_value(headers, "x-light-tenant")
-        .ok_or_else(|| ApiError::unauthorized("missing x-light-tenant"))?;
-    let scopes = header_value(headers, "x-light-scopes").unwrap_or_default();
-    let granted = scopes
-        .split([',', ' '])
-        .map(str::trim)
-        .any(|scope| scope == "probe:write" || scope == "probe:*");
-    if !granted {
-        return Err(ApiError::forbidden("missing scope probe:write"));
+fn center_context(
+    identity: Option<Extension<CenterIdentity>>,
+    centers: &CenterRegistry,
+    required_scope: &str,
+) -> Result<CenterContext, ApiError> {
+    let Some(Extension(identity)) = identity else {
+        return Err(ApiError::unauthorized(
+            "center service client certificate required",
+        ));
+    };
+    let Some(grant) = centers.get(&identity.service) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "service_not_registered",
+            format!("center service {} is not registered", identity.service),
+        ));
+    };
+    if !grant.has_scope(required_scope) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "service_scope_denied",
+            format!("missing scope {required_scope}"),
+        ));
     }
-    Ok(CenterContext { tenant_id })
+    Ok(CenterContext {
+        tenant_id: grant.tenant_id.clone(),
+    })
 }
 
-fn agent_context(headers: &HeaderMap) -> Result<AgentContext, ApiError> {
-    let tenant_id = header_value(headers, "x-light-agent-tenant")
-        .ok_or_else(|| ApiError::unauthorized("missing x-light-agent-tenant"))?;
-    let env_id = header_value(headers, "x-light-agent-env")
-        .ok_or_else(|| ApiError::unauthorized("missing x-light-agent-env"))?;
-    let agent_id = header_value(headers, "x-light-agent-id")
-        .ok_or_else(|| ApiError::unauthorized("missing x-light-agent-id"))?;
+fn agent_context(identity: Option<Extension<AgentIdentity>>) -> Result<AgentContext, ApiError> {
+    let Some(Extension(identity)) = identity else {
+        return Err(ApiError::unauthorized("agent client certificate required"));
+    };
     Ok(AgentContext {
-        tenant_id,
-        env_id,
-        agent_id,
+        tenant_id: identity.tenant_id.clone(),
+        env_id: identity.env_id.clone(),
+        agent_id: identity.agent_id.clone(),
     })
 }
 
 async fn register_task(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    identity: Option<Extension<CenterIdentity>>,
     Json(request): Json<RegisterTaskRequest>,
 ) -> Result<(StatusCode, Json<RegisterTaskResponse>), ApiError> {
-    let center = center_context(&headers)?;
+    let center = center_context(identity, &state.centers, "probe:write")?;
     let response = state
         .service
         .register(&center.tenant_id, request, Utc::now())
+        .await
         .map_err(ApiError::from_service)?;
     Ok((StatusCode::CREATED, Json(response)))
 }
 
 async fn revoke_task(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    identity: Option<Extension<CenterIdentity>>,
     Path(probe_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let center = center_context(&headers)?;
+    let center = center_context(identity, &state.centers, "probe:write")?;
     state
         .service
         .revoke(&center.tenant_id, &probe_id, Utc::now())
+        .await
         .map_err(ApiError::from_service)?;
     Ok(Json(json!({ "revoked": true })))
 }
 
 async fn claim_task(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    identity: Option<Extension<AgentIdentity>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(request): Json<ClaimRequest>,
 ) -> Result<Json<ProbeResult>, ApiError> {
-    let agent = agent_context(&headers)?;
+    let agent = agent_context(identity)?;
     let observed_ip = peer.ip();
     let result = state
         .service
@@ -172,20 +190,16 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn unauthorized(message: impl Into<String>) -> Self {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::UNAUTHORIZED,
-            code: "unauthorized",
+            status,
+            code,
             message: message.into(),
         }
     }
 
-    fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            code: "forbidden",
-            message: message.into(),
-        }
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
     fn from_service(error: ServiceError) -> Self {
@@ -196,6 +210,10 @@ impl ApiError {
             ServiceError::Expired | ServiceError::Revoked | ServiceError::InProgress => {
                 StatusCode::CONFLICT
             }
+            ServiceError::RateLimited | ServiceError::QuotaExceeded => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            ServiceError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {
             status,
