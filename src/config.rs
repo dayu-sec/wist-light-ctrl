@@ -12,6 +12,8 @@ use serde::Deserialize;
 pub struct Config {
     pub server: ServerConfig,
     pub vantage: VantageConfig,
+    #[serde(default)]
+    pub probe: ProbeConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -29,6 +31,47 @@ pub struct ServerConfig {
 pub struct VantageConfig {
     /// 这个实例的 vantage 身份（多 vantage 时每个实例唯一）。
     pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeConfig {
+    /// 单个目标的 TCP connect 超时（毫秒）。
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// 登记任务不指定 ttl_seconds 时的默认有效期（秒）。
+    #[serde(default = "default_task_ttl_secs")]
+    pub default_task_ttl_secs: u64,
+    /// 允许的最大有效期（秒）；超出的登记被拒。
+    #[serde(default = "default_max_task_ttl_secs")]
+    pub max_task_ttl_secs: u64,
+    /// 单个任务允许的最大目标数。
+    #[serde(default = "default_max_targets_per_task")]
+    pub max_targets_per_task: usize,
+}
+
+fn default_connect_timeout_ms() -> u64 {
+    2000
+}
+fn default_task_ttl_secs() -> u64 {
+    120
+}
+fn default_max_task_ttl_secs() -> u64 {
+    900
+}
+fn default_max_targets_per_task() -> usize {
+    16
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: default_connect_timeout_ms(),
+            default_task_ttl_secs: default_task_ttl_secs(),
+            max_task_ttl_secs: default_max_task_ttl_secs(),
+            max_targets_per_task: default_max_targets_per_task(),
+        }
+    }
 }
 
 impl Config {
@@ -59,6 +102,17 @@ impl Config {
         if self.vantage.id.trim().is_empty() {
             bail!("vantage.id is required");
         }
+        if self.probe.connect_timeout_ms == 0 {
+            bail!("probe.connect_timeout_ms must be > 0");
+        }
+        if self.probe.default_task_ttl_secs == 0
+            || self.probe.default_task_ttl_secs > self.probe.max_task_ttl_secs
+        {
+            bail!("probe.default_task_ttl_secs must be in 1..=max_task_ttl_secs");
+        }
+        if self.probe.max_targets_per_task == 0 {
+            bail!("probe.max_targets_per_task must be > 0");
+        }
         Ok(())
     }
 }
@@ -83,10 +137,11 @@ id = "vantage-dev-1"
 "#;
 
     #[test]
-    fn parses_minimal_config() {
+    fn parses_minimal_config_with_default_probe_policy() {
         let config = Config::parse(EXAMPLE).expect("parse");
         assert_eq!(config.server.listen_addr, "127.0.0.1:19500");
         assert_eq!(config.vantage.id, "vantage-dev-1");
+        assert_eq!(config.probe, ProbeConfig::default());
     }
 
     #[test]
@@ -98,6 +153,13 @@ id = "vantage-dev-1"
     #[test]
     fn rejects_unknown_fields() {
         let text = format!("{EXAMPLE}\nunknown = 1\n");
+        assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_default_ttl_above_max() {
+        let text =
+            format!("{EXAMPLE}\n[probe]\ndefault_task_ttl_secs = 1000\nmax_task_ttl_secs = 60\n");
         assert!(Config::parse(&text).is_err());
     }
 }

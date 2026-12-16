@@ -11,3 +11,12 @@ public_base_url = "https://light.example.com"
 [vantage]
 # 每个实例一个 vantage 身份（多 vantage 部署时全局唯一）。
 id = "vantage-dev-1"
+
+[probe]
+# 单目标 TCP connect 超时（毫秒）。
+connect_timeout_ms = 2000
+# 任务默认/最大有效期（秒）。
+default_task_ttl_secs = 120
+max_task_ttl_secs = 900
+# 单任务最多目标数。
+max_targets_per_task = 16
