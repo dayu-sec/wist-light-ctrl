@@ -1,0 +1,13 @@
+# wist-light-ctrl 示例配置
+#
+# 真实配置由 stack 的 `sys/configs/ctrl/wist-light-ctrl.toml.tpl` 渲染到挂载目录。
+# 多租户 agent CA 信任锚与 center 服务身份等配置按设计文档后续补充。
+
+[server]
+# 骨架阶段：单监听。公网 API 与管理面的分离在 stack/后续迭代落地。
+listen_addr = "127.0.0.1:19500"
+public_base_url = "https://light.example.com"
+
+[vantage]
+# 每个实例一个 vantage 身份（多 vantage 部署时全局唯一）。
+id = "vantage-dev-1"
