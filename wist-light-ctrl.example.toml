@@ -40,9 +40,9 @@ retention_after_expiry_secs = 300
 
 # 多租户 mTLS 身份：配置了才启用（未配置时业务 API 全部拒绝）。
 # [identity]
-# server_cert_path = "/etc/wist-light/identity/server.crt.pem"
-# server_key_path = "/etc/wist-light/identity/server.key.pem"
-# center_ca_path = "/etc/wist-light/identity/center-ca.pem"
+# server_cert_path = "/etc/wist-light-identity/server.crt.pem"
+# server_key_path = "/etc/wist-light-identity/server.key.pem"
+# center_ca_path = "/etc/wist-light-identity/center-ca.pem"
 #
 # # center 服务登记表：服务证书 URI SAN `wist://service/<service>` → 租户 + scope
 # [[identity.centers]]
@@ -53,4 +53,4 @@ retention_after_expiry_secs = 300
 # # 按租户的 agent CA 信任锚（agent URI SAN `spiffe://<tenant>/<env>/agent/<agent_id>`）
 # [[identity.tenant_agent_cas]]
 # tenant_id = "tenant-a"
-# ca_path = "/etc/wist-light/identity/tenant-a-agent-ca.pem"
+# ca_path = "/etc/wist-light-identity/tenant-a-agent-ca.pem"
