@@ -12,7 +12,7 @@ FROM ubuntu:24.04
 ARG TARGETARCH
 
 LABEL org.opencontainers.image.source="https://github.com/dayu-sec/wist-light-ctrl"
-LABEL org.opencontainers.image.description="Artifact and image distribution: ghcr → multi-cloud registries"
+LABEL org.opencontainers.image.description="wist-light lighthouse control plane: multi-tenant reachability probe tasks"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # 运行时需要：根证书（各云 registry 的 TLS）、静态 busybox（编排健康检查）、
@@ -36,5 +36,5 @@ USER 10001:10001
 EXPOSE 19500
 
 # 健康检查由编排（compose）按实际端口定义；镜像里只提供 /bin/busybox。
+# 配置路径来自 WIST_LIGHT_CONFIG（或位置参数）；没有子命令。
 ENTRYPOINT ["wist-light-ctrl"]
-CMD ["serve"]
