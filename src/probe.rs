@@ -311,11 +311,8 @@ mod tests {
             .unwrap();
         let open_port = open_listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            loop {
-                match open_listener.accept().await {
-                    Ok((stream, _)) => drop(stream),
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = open_listener.accept().await {
+                drop(stream);
             }
         });
         let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

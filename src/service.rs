@@ -494,7 +494,7 @@ impl Service {
             Ok(StartOutcome::Started) => {}
             Ok(StartOutcome::AlreadyDone(result)) => {
                 self.release_agent(&agent_key, tenant);
-                return Ok(result);
+                return Ok(*result);
             }
             Ok(StartOutcome::InProgress) => {
                 self.release_agent(&agent_key, tenant);

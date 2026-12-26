@@ -92,7 +92,7 @@ pub enum StartOutcome {
     /// 本次调用把任务从 pending 原子地切到 probing，开始探测。
     Started,
     /// 任务已经完成，幂等返回既有结果。
-    AlreadyDone(ProbeResult),
+    AlreadyDone(Box<ProbeResult>),
     /// 另一个认领正在探测中。
     InProgress,
     Missing,
@@ -177,7 +177,7 @@ impl TaskStore for MemoryStore {
     async fn list_recent(&self, limit: usize) -> anyhow::Result<Vec<TaskRecord>> {
         let tasks = self.tasks.lock().expect("lock tasks");
         let mut records: Vec<TaskRecord> = tasks.values().cloned().collect();
-        records.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        records.sort_by_key(|left| std::cmp::Reverse(left.created_at));
         records.truncate(limit);
         Ok(records)
     }
@@ -218,7 +218,7 @@ impl TaskStore for MemoryStore {
                 Ok(StartOutcome::Started)
             }
             TaskStatus::Done => match &record.result {
-                Some(result) => Ok(StartOutcome::AlreadyDone(result.clone())),
+                Some(result) => Ok(StartOutcome::AlreadyDone(Box::new(result.clone()))),
                 None => Ok(StartOutcome::Missing),
             },
             TaskStatus::Probing => {
@@ -467,7 +467,7 @@ mod pg {
             let record = row_to_record(row)?;
             match record.status {
                 TaskStatus::Done => match record.result {
-                    Some(result) => Ok(StartOutcome::AlreadyDone(result)),
+                    Some(result) => Ok(StartOutcome::AlreadyDone(Box::new(result))),
                     None => Ok(StartOutcome::Missing),
                 },
                 TaskStatus::Probing => Ok(StartOutcome::InProgress),
