@@ -415,6 +415,7 @@ impl Service {
     /// 先按输入上限（[`MAX_DISCOVERED_PORTS_INPUT`]）截断、去重，再按许可 `max_targets` 截断；
     /// 一个端口都没有则拒绝认领（不兼容许可预置 targets）。
     /// 认领（用已验链的身份对象）：A 方案下带上门关 id（来自中间 CA）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn claim_with_identity(
         &self,
         identity: &AgentIdentity,

@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.3.0-alpha] - 2026-12-27
+
+### 新增
+
+- 支持以中心网关客户端 CA 作为唯一信任锚（`identity.gateway_agent_ca_root_path`）：
+  agent 客户端证书可携带中心签发的中间 CA 链，灯塔从中间 CA 的
+  `wist://gateway/<gateway_id>` 读取网关身份；共享互联网灯塔只需信任中心 CA 根，
+  不再依赖网关侧固定的 `tenant-default`。旧租户 CA 模式保持兼容。
+- 测试许可新增 `gateway_id` 字段并写入任务记录（迁移 `0003_gateway_id.sql`）；
+  认领时优先按 `gateway_id` 核对网关身份，办公灯塔兼容存量无中间证书链的旧 leaf。
+
 ## [0.2.0-alpha] - 2026-12-26
 
 ### 新增
