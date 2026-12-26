@@ -261,8 +261,17 @@ pub struct IdentityConfig {
     /// 本服务私钥（PEM，0600）。
     pub server_key_path: PathBuf,
     /// 按租户的 agent CA 信任锚（每个租户可多份 CA 用于轮换，放同一 PEM 文件）。
+    ///
+    /// 旧的租户 CA 模式（办公灯塔内嵌场景）：按证书 URI SAN 的 tenant 段选 CA。
     #[serde(default)]
     pub tenant_agent_cas: Vec<TenantAgentCaConfig>,
+    /// 新的中心 CA 模式（A 方案，共享互联网灯塔用）：信任中心 CA-G 根（PEM 文件）。
+    ///
+    /// 客户端必须出示完整链：`agent leaf → 网关 agent CA（中心 CA-G 签发）→ CA-G 根`；
+    /// 灯塔从中间 CA 证书的 `wist://gateway/<id>` URI SAN 取得 `gateway_id` 做认领绑定。
+    /// 与 `tenant_agent_cas` 二选一（或同时配时本项优先）。
+    #[serde(default)]
+    pub gateway_agent_ca_root_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -447,8 +456,12 @@ fn validate_identity(identity: &IdentityConfig) -> anyhow::Result<()> {
             bail!("{label} is required");
         }
     }
-    if identity.tenant_agent_cas.is_empty() {
-        bail!("identity.tenant_agent_cas must not be empty");
+    let has_gateway_root = identity
+        .gateway_agent_ca_root_path
+        .as_deref()
+        .is_some_and(|path| !path.as_os_str().is_empty());
+    if !has_gateway_root && identity.tenant_agent_cas.is_empty() {
+        bail!("identity.tenant_agent_cas or identity.gateway_agent_ca_root_path is required");
     }
     let mut tenants = HashSet::new();
     for ca in &identity.tenant_agent_cas {

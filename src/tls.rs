@@ -18,7 +18,9 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 
 use crate::config::IdentityConfig;
-use crate::identity::{AgentIdentity, identity_from_certificate_der};
+use crate::identity::{
+    AgentIdentity, gateway_id_from_certificate_der, identity_from_certificate_der,
+};
 
 #[allow(deprecated)]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
@@ -38,43 +40,74 @@ pub fn build_server_config(identity: &IdentityConfig) -> anyhow::Result<rustls::
     let certs = load_certs(&identity.server_cert_path)?;
     let key = load_key(&identity.server_key_path)?;
 
-    let mut agents: HashMap<String, Arc<dyn ClientCertVerifier>> = HashMap::new();
-    for ca in &identity.tenant_agent_cas {
-        let pem = std::fs::read_to_string(&ca.ca_path)
-            .with_context(|| format!("read tenant agent CA {}", ca.ca_path.display()))?;
-        let verifier = strict_verifier(&pem)
-            .with_context(|| format!("build tenant verifier {}", ca.ca_path.display()))?;
-        agents.insert(ca.tenant_id.trim().to_string(), verifier);
-    }
-    if agents.is_empty() {
-        bail!("identity.tenant_agent_cas must contain at least one tenant CA");
-    }
-    let representative = agents
-        .values()
-        .next()
-        .cloned()
-        .expect("agents is not empty");
-    let verifier = TenantAwareVerifier {
-        agents,
-        representative,
+    // A 方案（中心 CA 根）：只信中心 CA-G；客户端必须带完整链
+    // `agent leaf → 网关 agent CA（中心 CA-G 签发）→ CA-G 根`。
+    let verifier: Arc<dyn ClientCertVerifier> = match identity
+        .gateway_agent_ca_root_path
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        Some(root_path) => {
+            let pem = std::fs::read_to_string(root_path)
+                .with_context(|| format!("read gateway agent CA root {}", root_path.display()))?;
+            strict_verifier(&pem).with_context(|| {
+                format!(
+                    "build gateway agent CA root verifier {}",
+                    root_path.display()
+                )
+            })?
+        }
+        None => {
+            let mut agents: HashMap<String, Arc<dyn ClientCertVerifier>> = HashMap::new();
+            for ca in &identity.tenant_agent_cas {
+                let pem = std::fs::read_to_string(&ca.ca_path)
+                    .with_context(|| format!("read tenant agent CA {}", ca.ca_path.display()))?;
+                let verifier = strict_verifier(&pem)
+                    .with_context(|| format!("build tenant verifier {}", ca.ca_path.display()))?;
+                agents.insert(ca.tenant_id.trim().to_string(), verifier);
+            }
+            if agents.is_empty() {
+                bail!("identity.tenant_agent_cas must contain at least one tenant CA");
+            }
+            let representative = agents
+                .values()
+                .next()
+                .cloned()
+                .expect("agents is not empty");
+            Arc::new(TenantAwareVerifier {
+                agents,
+                representative,
+            })
+        }
     };
 
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|err| anyhow::anyhow!("build TLS provider: {err}"))?;
     builder
-        .with_client_cert_verifier(Arc::new(verifier))
+        .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|err| anyhow::anyhow!("invalid TLS certificate or private key: {err}"))
 }
 
 /// 从已完成握手的连接里取已验证的 agent 身份。
+///
+/// 除了叶证书的 agent URI SAN，还会从链上的中间 CA 证书（中心 CA-G 签发的网关
+/// agent CA）取 `gateway_id`（`wist://gateway/<id>`）—— 旧租户 CA 模式没有中间证书，
+/// 此时 `gateway_id` 为 `None`。
 pub fn peer_identity(conn: &rustls::server::ServerConnection) -> Result<AgentIdentity, String> {
-    let leaf = conn
+    let chain = conn
         .peer_certificates()
-        .and_then(|chain| chain.first())
         .ok_or_else(|| "client presented no certificate".to_string())?;
-    identity_from_certificate_der(leaf.as_ref())
+    let leaf = chain
+        .first()
+        .ok_or_else(|| "client presented no certificate".to_string())?;
+    let identity = identity_from_certificate_der(leaf.as_ref())?;
+    let gateway_id = chain
+        .iter()
+        .skip(1)
+        .find_map(|cert| gateway_id_from_certificate_der(cert.as_ref()));
+    Ok(identity.with_gateway_id(gateway_id))
 }
 
 struct TenantAwareVerifier {
@@ -280,6 +313,7 @@ mod tests {
                 tenant_id: "tenant-a".into(),
                 ca_path: agent_ca_a_path,
             }],
+            gateway_agent_ca_root_path: None,
         };
 
         Fixture {
@@ -435,5 +469,159 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A 方案（中心 CA 根）：只信中心 CA-G；客户端要带 `leaf → 网关 agent CA → CA-G` 链，
+    /// 身份从中间 CA 的 `wist://gateway/<id>` URI SAN 取出。
+    #[tokio::test]
+    async fn gateway_root_mode_verifies_chain_and_reads_gateway_id() {
+        use rcgen::KeyUsagePurpose;
+
+        let dir = temp_dir("gwroot");
+        let (server_ca, server_ca_key) = make_ca("server ca");
+        let (center_root, center_root_key) = make_ca("center gateway client ca");
+
+        // 网关 agent CA：中心 CA 签的中间 CA，带网关 URI SAN。
+        let gw_ca_key = KeyPair::generate().expect("key");
+        let mut gw_params = CertificateParams::new(Vec::<String>::new()).expect("params");
+        gw_params
+            .distinguished_name
+            .push(DnType::CommonName, "Wist Agent CA");
+        gw_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        gw_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        gw_params.subject_alt_names = vec![SanType::URI(
+            "wist://gateway/gw-001".try_into().expect("uri"),
+        )];
+        gw_params.use_authority_key_identifier_extension = true;
+        let gw_ca = gw_params
+            .signed_by(&gw_ca_key, &center_root, &center_root_key)
+            .expect("gateway agent ca");
+        let (leaf_pem, leaf_key_pem) = make_client_cert(
+            &gw_ca,
+            &gw_ca_key,
+            "spiffe://tenant-default/env-default/agent/agent-1",
+        );
+        let chain_pem = format!("{}\n{}", leaf_pem.trim_end(), gw_ca.pem().trim_end());
+
+        let server_key = KeyPair::generate().expect("server key");
+        let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).expect("p");
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "localhost");
+        let server_cert = server_params
+            .signed_by(&server_key, &server_ca, &server_ca_key)
+            .expect("server cert");
+        let write = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).expect("write");
+            path
+        };
+        let root_path = write("center-ca.pem", &center_root.pem());
+        let identity = IdentityConfig {
+            server_cert_path: write("server.crt.pem", &server_cert.pem()),
+            server_key_path: write("server.key.pem", &server_key.serialize_pem()),
+            tenant_agent_cas: Vec::new(),
+            gateway_agent_ca_root_path: Some(root_path),
+        };
+        let server = build_server_config(&identity).expect("server config");
+        let server_ca_pem = server_ca.pem();
+
+        // 带中间证书的完整链 → 握手成功，gateway_id 从中间 CA 读出。
+        let agent = handshake(
+            server.clone(),
+            client_config(&server_ca_pem, Some((&chain_pem, &leaf_key_pem))),
+        )
+        .await
+        .expect("chain handshake");
+        assert_eq!(
+            agent,
+            AgentIdentity::new("tenant-default", "env-default", "agent-1")
+                .with_gateway_id(Some("gw-001".into()))
+        );
+
+        // 只给 leaf、不带中间证书 → 链验不过（没有别的信任锚）。
+        assert!(
+            handshake(
+                server,
+                client_config(&server_ca_pem, Some((&leaf_pem, &leaf_key_pem))),
+            )
+            .await
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧租户 CA 模式（办公灯塔过渡期）：客户带中心签发的中间 CA 链时，
+    /// 仍能按自签 agent CA 锚验通（直接锚路径），并读出 gateway_id。
+    #[tokio::test]
+    async fn legacy_tenant_anchor_accepts_chain_with_center_signed_intermediate() {
+        use rcgen::KeyUsagePurpose;
+
+        let dir = temp_dir("legacy-chain");
+        let (server_ca, server_ca_key) = make_ca("server ca");
+        let (center_root, center_root_key) = make_ca("center gateway client ca");
+        let agent_key = KeyPair::generate().expect("key");
+        let mut anchor_params = CertificateParams::new(Vec::<String>::new()).expect("params");
+        anchor_params
+            .distinguished_name
+            .push(DnType::CommonName, "Wist Agent CA");
+        anchor_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut inter_params = anchor_params.clone();
+        let anchor = anchor_params
+            .self_signed(&agent_key)
+            .expect("self-signed anchor");
+
+        // 同一个公钥/主体，再签一张中心 CA 发的中间证书。
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        inter_params.subject_alt_names = vec![SanType::URI(
+            "wist://gateway/gw-001".try_into().expect("uri"),
+        )];
+        inter_params.use_authority_key_identifier_extension = true;
+        let intermediate = inter_params
+            .signed_by(&agent_key, &center_root, &center_root_key)
+            .expect("intermediate");
+        let (leaf_pem, leaf_key_pem) = make_client_cert(
+            &anchor,
+            &agent_key,
+            "spiffe://tenant-a/env-dev/agent/agent-1",
+        );
+        let chain_pem = format!("{}\n{}", leaf_pem.trim_end(), intermediate.pem().trim_end());
+
+        let server_key = KeyPair::generate().expect("server key");
+        let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).expect("p");
+        server_params
+            .distinguished_name
+            .push(DnType::CommonName, "localhost");
+        let server_cert = server_params
+            .signed_by(&server_key, &server_ca, &server_ca_key)
+            .expect("server cert");
+        let write = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).expect("write");
+            path
+        };
+        let identity = IdentityConfig {
+            server_cert_path: write("server.crt.pem", &server_cert.pem()),
+            server_key_path: write("server.key.pem", &server_key.serialize_pem()),
+            tenant_agent_cas: vec![TenantAgentCaConfig {
+                tenant_id: "tenant-a".into(),
+                ca_path: write("agent-ca.pem", &anchor.pem()),
+            }],
+            gateway_agent_ca_root_path: None,
+        };
+        let server = build_server_config(&identity).expect("server config");
+        let agent = handshake(
+            server,
+            client_config(&server_ca.pem(), Some((&chain_pem, &leaf_key_pem))),
+        )
+        .await
+        .expect("legacy anchor accepts chain");
+        assert_eq!(
+            agent,
+            AgentIdentity::new("tenant-a", "env-dev", "agent-1")
+                .with_gateway_id(Some("gw-001".into()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

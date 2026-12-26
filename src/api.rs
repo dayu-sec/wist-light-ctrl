@@ -208,21 +208,11 @@ fn record_view(record: &TaskRecord) -> Value {
     })
 }
 
-struct AgentContext {
-    tenant_id: String,
-    env_id: String,
-    agent_id: String,
-}
-
-fn agent_context(identity: Option<Extension<AgentIdentity>>) -> Result<AgentContext, ApiError> {
+fn agent_context(identity: Option<Extension<AgentIdentity>>) -> Result<AgentIdentity, ApiError> {
     let Some(Extension(identity)) = identity else {
         return Err(ApiError::unauthorized("agent client certificate required"));
     };
-    Ok(AgentContext {
-        tenant_id: identity.tenant_id.clone(),
-        env_id: identity.env_id.clone(),
-        agent_id: identity.agent_id.clone(),
-    })
+    Ok(identity.clone())
 }
 
 async fn claim_task(
@@ -235,10 +225,8 @@ async fn claim_task(
     let observed_ip = peer.ip();
     let result = state
         .service
-        .claim(
-            &agent.tenant_id,
-            &agent.env_id,
-            &agent.agent_id,
+        .claim_with_identity(
+            &agent,
             &request.probe_id,
             &request.token,
             &request.ports,

@@ -17,6 +17,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, LimitsConfig};
+use crate::identity::AgentIdentity;
 use crate::model::{
     BindingClaim, Family, ProbeResult, ProbeTarget, Protocol, PulledTask, VantageKind,
 };
@@ -288,6 +289,7 @@ impl Service {
         let tenant_id = task.tenant_id.trim().to_string();
         let env_id = task.env_id.trim().to_string();
         let agent_id = task.agent_id.trim().to_string();
+        let gateway_id = task.gateway_id.trim().to_string();
         if tenant_id.is_empty() {
             return Err(ServiceError::InvalidInput("tenant_id is required".into()));
         }
@@ -389,6 +391,7 @@ impl Service {
             tenant_id,
             env_id,
             agent_id,
+            gateway_id,
             mode: task.mode,
             max_targets,
             targets: task.targets,
@@ -411,12 +414,68 @@ impl Service {
     /// 待探测端口只来自 `discovered_ports`（agentd 本次暴露面调查在本机发现的监听端口）：
     /// 先按输入上限（[`MAX_DISCOVERED_PORTS_INPUT`]）截断、去重，再按许可 `max_targets` 截断；
     /// 一个端口都没有则拒绝认领（不兼容许可预置 targets）。
+    /// 认领（用已验链的身份对象）：A 方案下带上门关 id（来自中间 CA）。
+    pub async fn claim_with_identity(
+        &self,
+        identity: &AgentIdentity,
+        probe_id: &str,
+        token: &str,
+        discovered_ports: &[u16],
+        binding: Option<BindingClaim>,
+        observed_ip: IpAddr,
+        now: DateTime<Utc>,
+    ) -> Result<ProbeResult, ServiceError> {
+        self.claim_inner(
+            &identity.tenant_id,
+            &identity.env_id,
+            &identity.agent_id,
+            identity.gateway_id.as_deref(),
+            probe_id,
+            token,
+            discovered_ports,
+            binding,
+            observed_ip,
+            now,
+        )
+        .await
+    }
+
+    /// 认领（旧签名：不带 certificate chain 上的 gateway_id）。
     #[allow(clippy::too_many_arguments)]
     pub async fn claim(
         &self,
         tenant_id: &str,
         env_id: &str,
         agent_id: &str,
+        probe_id: &str,
+        token: &str,
+        discovered_ports: &[u16],
+        binding: Option<BindingClaim>,
+        observed_ip: IpAddr,
+        now: DateTime<Utc>,
+    ) -> Result<ProbeResult, ServiceError> {
+        self.claim_inner(
+            tenant_id,
+            env_id,
+            agent_id,
+            None,
+            probe_id,
+            token,
+            discovered_ports,
+            binding,
+            observed_ip,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_inner(
+        &self,
+        tenant_id: &str,
+        env_id: &str,
+        agent_id: &str,
+        gateway_id: Option<&str>,
         probe_id: &str,
         token: &str,
         discovered_ports: &[u16],
@@ -448,11 +507,37 @@ impl Service {
             .map_err(storage_error)?
             .ok_or(ServiceError::NotFound)?;
 
-        if record.tenant_id != tenant_id.trim()
-            || record.env_id != env_id.trim()
-            || record.agent_id != agent_id.trim()
-        {
+        if record.env_id != env_id.trim() || record.agent_id != agent_id.trim() {
             return Err(ServiceError::Forbidden);
+        }
+        let expected_gateway = record.gateway_id.trim();
+        let presented_gateway = gateway_id.map(str::trim).filter(|id| !id.is_empty());
+        if !expected_gateway.is_empty() && presented_gateway.is_some() {
+            // A 方案：许可绑定目标网关 id；认领者证书链上的网关 agent CA 中间证书
+            // （中心 CA-G 签发）标着 `wist://gateway/<id>`，必须与许可一致。
+            if presented_gateway != Some(expected_gateway) {
+                return Err(ServiceError::Forbidden);
+            }
+        } else if expected_gateway.is_empty() {
+            // 旧许可（没有 gateway_id）：
+            // - 办公灯塔（`kind=internal`）是单租户，入站 mTLS 已按本栈唯一的 agent CA 验链，
+            //   证书里 tenant 恒为网关侧 `tenant-default`，而许可 tenant 是中心客户 ID（customer_id），
+            //   两者本来就不同，不能拿它比对；这里只核对 env / agent。
+            // - 共享互联网灯塔（`kind=internet`）仍要求一致。
+            let tenant_matches = match self.vantage_kind {
+                VantageKind::Internal => true,
+                VantageKind::Internet => record.tenant_id == tenant_id.trim(),
+            };
+            if !tenant_matches {
+                return Err(ServiceError::Forbidden);
+            }
+        } else {
+            // 许可带 gateway_id、但客户端没带中间 CA（旧 agent 尚未换到带链证书）：
+            // - 办公灯塔（单租户）过渡期按本栈 CA 验链即可，放行；
+            // - 共享互联网灯塔（多租户）不能仅凭 token 接受无网关归属的证书，拒绝。
+            if self.vantage_kind == VantageKind::Internet {
+                return Err(ServiceError::Forbidden);
+            }
         }
         if record.is_revoked() {
             return Err(ServiceError::Revoked);
@@ -635,6 +720,7 @@ id = "vantage-test-1"
             tenant_id: "tenant-a".into(),
             env_id: "env-dev".into(),
             agent_id: "agent-1".into(),
+            gateway_id: String::new(),
             mode: ProbeMode::ExistingListener,
             max_targets: None,
             targets: vec![],
@@ -749,6 +835,156 @@ id = "vantage-test-1"
             .await
             .expect("idempotent claim");
         assert_eq!(second, first);
+    }
+
+    /// 办公灯塔（单租户）：许可里的 `tenant_id` 是中心客户 ID，而 agent 证书 URI SAN 的
+    /// tenant 段是网关侧的 `tenant-default`（固定值）——认领不能因为两者不同而 403；
+    /// 仍要核对 env / agent（以及 token），结果里的 tenant_id 保留中心的客户 ID。
+    #[tokio::test]
+    async fn internal_lighthouse_accepts_customer_tenant_task_claimed_by_gateway_tenant() {
+        let cfg = Config::parse(
+            r#"
+[server]
+listen_addr = "127.0.0.1:19500"
+
+[vantage]
+id = "internal-test-1"
+kind = "internal"
+"#,
+        )
+        .expect("config");
+        let svc = Service::new(&cfg, Arc::new(MemoryStore::new()));
+        let now = Utc::now();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let mut task = pulled("prb_internal", "plt_internal", now);
+        task.lighthouse_id = "internal-test-1".into();
+        task.vantage_id = "internal-test-1".into();
+        task.kind = VantageKind::Internal;
+        task.tenant_id = "1000000000000000001".into();
+        svc.ingest_center_task(task, now).await.expect("ingest");
+
+        // 网关侧证书身份租户恒为 tenant-default，与许可里的客户 ID 不同。
+        assert_eq!(
+            svc.claim(
+                "tenant-default",
+                "env-dev",
+                "agent-other",
+                "prb_internal",
+                "plt_internal",
+                &[port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await,
+            Err(ServiceError::Forbidden)
+        );
+        assert_eq!(
+            svc.claim(
+                "tenant-default",
+                "env-other",
+                "agent-1",
+                "prb_internal",
+                "plt_internal",
+                &[port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await,
+            Err(ServiceError::Forbidden)
+        );
+
+        let result = svc
+            .claim(
+                "tenant-default",
+                "env-dev",
+                "agent-1",
+                "prb_internal",
+                "plt_internal",
+                &[port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim");
+        assert_eq!(result.tenant_id, "1000000000000000001");
+        assert_eq!(result.vantage_kind, VantageKind::Internal);
+        assert_eq!(result.targets[0].outcome, TargetOutcome::Reachable);
+    }
+
+    /// A 方案：许可带 `gateway_id` 时，认领者必须出示带该网关中间 CA 的证书链
+    /// （`identity.gateway_id` 一致），否则 403；错 gateway / 无中间证书都被拒。
+    #[tokio::test]
+    async fn gateway_bound_task_requires_matching_chain_gateway_id() {
+        let svc = service();
+        let now = Utc::now();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let mut task = pulled("prb_gw", "plt_gw", now);
+        task.gateway_id = "gw-001".into();
+        svc.ingest_center_task(task, now).await.expect("ingest");
+
+        let identity_with = |gateway_id: Option<&str>| {
+            AgentIdentity::new("tenant-default", "env-dev", "agent-1")
+                .with_gateway_id(gateway_id.map(str::to_string))
+        };
+        assert_eq!(
+            svc.claim_with_identity(
+                &identity_with(None),
+                "prb_gw",
+                "plt_gw",
+                &[port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await,
+            Err(ServiceError::Forbidden)
+        );
+        assert_eq!(
+            svc.claim_with_identity(
+                &identity_with(Some("gw-002")),
+                "prb_gw",
+                "plt_gw",
+                &[port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await,
+            Err(ServiceError::Forbidden)
+        );
+        let result = svc
+            .claim_with_identity(
+                &identity_with(Some("gw-001")),
+                "prb_gw",
+                "plt_gw",
+                &[port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim");
+        assert_eq!(result.targets[0].outcome, TargetOutcome::Reachable);
     }
 
     #[tokio::test]

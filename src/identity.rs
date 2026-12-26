@@ -12,6 +12,8 @@ use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 const AGENT_URI_PREFIX: &str = "spiffe://";
 const AGENT_URI_MARKER: &str = "/agent/";
+/// 网关 agent CA 中间证书里的网关 URI SAN 前缀（中心 CA-G 签发）。
+const GATEWAY_URI_PREFIX: &str = "wist://gateway/";
 
 /// agent 客户端证书里的身份。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -19,6 +21,11 @@ pub struct AgentIdentity {
     pub tenant_id: String,
     pub env_id: String,
     pub agent_id: String,
+    /// 客户端证书链里中间 CA（中心 CA-G 签发的网关 agent CA）标注的网关 id。
+    ///
+    /// 旧租户 CA 模式（无中间证书）为 `None`；A 方案下共享灯塔用它做认领者绑定。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_id: Option<String>,
 }
 
 impl AgentIdentity {
@@ -31,7 +38,13 @@ impl AgentIdentity {
             tenant_id: tenant_id.into(),
             env_id: env_id.into(),
             agent_id: agent_id.into(),
+            gateway_id: None,
         }
+    }
+
+    pub fn with_gateway_id(mut self, gateway_id: Option<String>) -> Self {
+        self.gateway_id = gateway_id;
+        self
     }
 }
 
@@ -79,6 +92,24 @@ pub fn identity_from_certificate_der(certificate_der: &[u8]) -> Result<AgentIden
         }
     }
     Err("client certificate has no agent URI SAN".to_string())
+}
+
+/// 从中间 CA 证书 DER 读网关 URI SAN（`wist://gateway/<gateway_id>`）。
+///
+/// 不是网关 agent CA（没有该 URI SAN）则返回 `None`。
+pub fn gateway_id_from_certificate_der(certificate_der: &[u8]) -> Option<String> {
+    let (_, certificate) = X509Certificate::from_der(certificate_der).ok()?;
+    let san = certificate.subject_alternative_name().ok()??;
+    for name in &san.value.general_names {
+        if let GeneralName::URI(uri) = name
+            && let Some(id) = uri
+                .strip_prefix(GATEWAY_URI_PREFIX)
+                .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

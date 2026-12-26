@@ -59,6 +59,9 @@ pub struct PulledTask {
     pub tenant_id: String,
     pub env_id: String,
     pub agent_id: String,
+    /// 目标 agent 所属网关（A 方案身份绑定；旧中心不带 → 空）。
+    #[serde(default)]
+    pub gateway_id: String,
     pub mode: ProbeMode,
     /// 许可预置目标：固定端口模式已删除，含非空 `targets` 的许可入账即被拒绝。
     pub targets: Vec<ProbeTarget>,
