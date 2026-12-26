@@ -1,9 +1,8 @@
-//! 服务端 mTLS：多租户 agent CA 信任锚 + center 服务 CA 信任锚。
+//! 服务端 mTLS：按租户的 agent CA 信任锚。
 //!
-//! 同一监听同时服务 center 与 agent 两类调用方，但验链严格按证书主体分派：
-//! - agent 证书（URI SAN `spiffe://<tenant>/<env>/agent/<id>`）只能验到该租户的 CA；
-//! - center 服务证书（URI SAN `wist://service/<name>`）只能验到内部服务 CA（CA-I）；
-//! - 都没有 / 未知租户 / 链不对，在握手期直接被拒。
+//! 入站只服务 agent 认领（URI SAN `spiffe://<tenant>/<env>/agent/<id>`）：
+//! 只能验到该租户的 CA；都不是 / 未知租户 / 链不对，握手期直接拒。
+//! 灯塔向中心拉许可走的出站 mTLS 在 `[center]` / `center_pull` 里。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,7 +18,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 
 use crate::config::IdentityConfig;
-use crate::identity::{ClientIdentity, identity_from_certificate_der};
+use crate::identity::{AgentIdentity, identity_from_certificate_der};
 
 #[allow(deprecated)]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
@@ -39,15 +38,6 @@ pub fn build_server_config(identity: &IdentityConfig) -> anyhow::Result<rustls::
     let certs = load_certs(&identity.server_cert_path)?;
     let key = load_key(&identity.server_key_path)?;
 
-    let center_ca_pem = std::fs::read_to_string(&identity.center_ca_path)
-        .with_context(|| format!("read center CA {}", identity.center_ca_path.display()))?;
-    let center = strict_verifier(&center_ca_pem).with_context(|| {
-        format!(
-            "build center verifier {}",
-            identity.center_ca_path.display()
-        )
-    })?;
-
     let mut agents: HashMap<String, Arc<dyn ClientCertVerifier>> = HashMap::new();
     for ca in &identity.tenant_agent_cas {
         let pem = std::fs::read_to_string(&ca.ca_path)
@@ -56,14 +46,15 @@ pub fn build_server_config(identity: &IdentityConfig) -> anyhow::Result<rustls::
             .with_context(|| format!("build tenant verifier {}", ca.ca_path.display()))?;
         agents.insert(ca.tenant_id.trim().to_string(), verifier);
     }
-
+    if agents.is_empty() {
+        bail!("identity.tenant_agent_cas must contain at least one tenant CA");
+    }
     let representative = agents
         .values()
         .next()
         .cloned()
-        .unwrap_or_else(|| center.clone());
+        .expect("agents is not empty");
     let verifier = TenantAwareVerifier {
-        center,
         agents,
         representative,
     };
@@ -77,8 +68,8 @@ pub fn build_server_config(identity: &IdentityConfig) -> anyhow::Result<rustls::
         .map_err(|err| anyhow::anyhow!("invalid TLS certificate or private key: {err}"))
 }
 
-/// 从已完成握手的连接里取已验证的客户端身份。
-pub fn peer_identity(conn: &rustls::server::ServerConnection) -> Result<ClientIdentity, String> {
+/// 从已完成握手的连接里取已验证的 agent 身份。
+pub fn peer_identity(conn: &rustls::server::ServerConnection) -> Result<AgentIdentity, String> {
     let leaf = conn
         .peer_certificates()
         .and_then(|chain| chain.first())
@@ -87,7 +78,6 @@ pub fn peer_identity(conn: &rustls::server::ServerConnection) -> Result<ClientId
 }
 
 struct TenantAwareVerifier {
-    center: Arc<dyn ClientCertVerifier>,
     agents: HashMap<String, Arc<dyn ClientCertVerifier>>,
     representative: Arc<dyn ClientCertVerifier>,
 }
@@ -120,23 +110,15 @@ impl ClientCertVerifier for TenantAwareVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, RustlsError> {
-        let identity = identity_from_certificate_der(end_entity.as_ref())
+        let agent = identity_from_certificate_der(end_entity.as_ref())
             .map_err(|_| RustlsError::InvalidCertificate(CertificateError::UnknownIssuer))?;
-        match identity {
-            ClientIdentity::Agent(agent) => {
-                let verifier =
-                    self.agents
-                        .get(&agent.tenant_id)
-                        .ok_or(RustlsError::InvalidCertificate(
-                            CertificateError::UnknownIssuer,
-                        ))?;
-                verifier.verify_client_cert(end_entity, intermediates, now)
-            }
-            ClientIdentity::Center(_) => {
-                self.center
-                    .verify_client_cert(end_entity, intermediates, now)
-            }
-        }
+        let verifier = self
+            .agents
+            .get(&agent.tenant_id)
+            .ok_or(RustlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ))?;
+        verifier.verify_client_cert(end_entity, intermediates, now)
     }
 
     fn verify_tls12_signature(
@@ -212,8 +194,7 @@ fn load_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CenterServiceConfig, TenantAgentCaConfig};
-    use crate::identity::AgentIdentity;
+    use crate::config::TenantAgentCaConfig;
 
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
     use rustls::pki_types::ServerName;
@@ -257,7 +238,6 @@ mod tests {
         dir: std::path::PathBuf,
         identity: IdentityConfig,
         server_ca_pem: String,
-        trust_center_cert: (String, String),
         trust_tenant_a_cert: (String, String),
         foreign_tenant_a_cert: (String, String),
         unknown_tenant_cert: (String, String),
@@ -274,7 +254,6 @@ mod tests {
         let (server_ca, server_ca_key) = make_ca("server ca");
         let (agent_ca_a, agent_ca_a_key) = make_ca("agent ca a");
         let (agent_ca_b, agent_ca_b_key) = make_ca("agent ca b");
-        let (center_ca, center_ca_key) = make_ca("center ca");
 
         let server_key = KeyPair::generate().expect("server key");
         let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).expect("p");
@@ -292,18 +271,11 @@ mod tests {
         };
         let server_cert_path = write("server.crt.pem", &server_cert.pem());
         let server_key_path = write("server.key.pem", &server_key.serialize_pem());
-        let center_ca_path = write("center-ca.pem", &center_ca.pem());
         let agent_ca_a_path = write("agent-ca-a.pem", &agent_ca_a.pem());
 
         let identity = IdentityConfig {
             server_cert_path,
             server_key_path,
-            center_ca_path,
-            centers: vec![CenterServiceConfig {
-                service: "wist-center".into(),
-                tenant_id: "tenant-a".into(),
-                scopes: vec!["probe:write".into()],
-            }],
             tenant_agent_cas: vec![TenantAgentCaConfig {
                 tenant_id: "tenant-a".into(),
                 ca_path: agent_ca_a_path,
@@ -314,11 +286,6 @@ mod tests {
             dir,
             identity,
             server_ca_pem: server_ca.pem(),
-            trust_center_cert: make_client_cert(
-                &center_ca,
-                &center_ca_key,
-                "wist://service/wist-center",
-            ),
             trust_tenant_a_cert: make_client_cert(
                 &agent_ca_a,
                 &agent_ca_a_key,
@@ -367,7 +334,7 @@ mod tests {
     async fn handshake(
         server: rustls::ServerConfig,
         client: rustls::ClientConfig,
-    ) -> Result<ClientIdentity, String> {
+    ) -> Result<AgentIdentity, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -401,23 +368,26 @@ mod tests {
     }
 
     #[test]
-    fn builds_server_config_and_rejects_empty_ca() {
+    fn builds_server_config_and_rejects_empty_agent_ca() {
         let f = fixture();
         assert!(build_server_config(&f.identity).is_ok());
         let empty = f.dir.join("empty.pem");
         std::fs::write(&empty, "").expect("write");
         let mut bad = f.identity.clone();
-        bad.center_ca_path = empty;
+        bad.tenant_agent_cas[0].ca_path = empty;
         assert!(build_server_config(&bad).is_err());
+        let mut no_agents = f.identity.clone();
+        no_agents.tenant_agent_cas.clear();
+        assert!(build_server_config(&no_agents).is_err());
     }
 
     #[tokio::test]
-    async fn verified_agent_and_center_certificates_identify_correctly() {
+    async fn verified_agent_certificate_identifies_correctly() {
         let f = fixture();
         let server = build_server_config(&f.identity).expect("server config");
 
         let agent = handshake(
-            server.clone(),
+            server,
             client_config(
                 &f.server_ca_pem,
                 Some((&f.trust_tenant_a_cert.0, &f.trust_tenant_a_cert.1)),
@@ -425,24 +395,7 @@ mod tests {
         )
         .await
         .expect("agent handshake");
-        assert_eq!(
-            agent,
-            ClientIdentity::Agent(AgentIdentity::new("tenant-a", "env-dev", "agent-1"))
-        );
-
-        let center = handshake(
-            server.clone(),
-            client_config(
-                &f.server_ca_pem,
-                Some((&f.trust_center_cert.0, &f.trust_center_cert.1)),
-            ),
-        )
-        .await
-        .expect("center handshake");
-        assert_eq!(
-            center,
-            ClientIdentity::Center(crate::identity::CenterIdentity::new("wist-center"))
-        );
+        assert_eq!(agent, AgentIdentity::new("tenant-a", "env-dev", "agent-1"));
     }
 
     #[tokio::test]

@@ -63,6 +63,8 @@ pub struct TaskRecord {
     pub env_id: String,
     pub agent_id: String,
     pub mode: ProbeMode,
+    /// 许可携带的单任务端口上限（已按灯塔本地安全上限夹紧）。
+    pub max_targets: usize,
     pub targets: Vec<ProbeTarget>,
     pub token_hash: [u8; 32],
     pub created_at: DateTime<Utc>,
@@ -109,6 +111,9 @@ pub trait TaskStore: Send + Sync {
     async fn insert(&self, record: TaskRecord) -> anyhow::Result<()>;
 
     async fn get(&self, probe_id: &str) -> anyhow::Result<Option<TaskRecord>>;
+
+    /// 最近的任务记录（按 `created_at` 降序，最多 `limit` 条），供只读运维控制台展示。
+    async fn list_recent(&self, limit: usize) -> anyhow::Result<Vec<TaskRecord>>;
 
     /// 统计尚未完成（pending/probing）、未撤销、未过期的任务数。
     async fn active_task_counts(
@@ -167,6 +172,14 @@ impl TaskStore for MemoryStore {
     async fn get(&self, probe_id: &str) -> anyhow::Result<Option<TaskRecord>> {
         let tasks = self.tasks.lock().expect("lock tasks");
         Ok(tasks.get(probe_id).cloned())
+    }
+
+    async fn list_recent(&self, limit: usize) -> anyhow::Result<Vec<TaskRecord>> {
+        let tasks = self.tasks.lock().expect("lock tasks");
+        let mut records: Vec<TaskRecord> = tasks.values().cloned().collect();
+        records.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        records.truncate(limit);
+        Ok(records)
     }
 
     async fn active_task_counts(
@@ -290,6 +303,7 @@ mod pg {
         env_id: String,
         agent_id: String,
         mode: String,
+        max_targets: i32,
         targets: serde_json::Value,
         token_hash: Vec<u8>,
         created_at: DateTime<Utc>,
@@ -325,6 +339,7 @@ mod pg {
             env_id: row.env_id,
             agent_id: row.agent_id,
             mode,
+            max_targets: row.max_targets.max(1) as usize,
             targets,
             token_hash,
             created_at: row.created_at,
@@ -345,15 +360,16 @@ mod pg {
             let targets = serde_json::to_value(&record.targets)?;
             sqlx::query(
                 "insert into light_probe_task \
-                 (probe_id, tenant_id, env_id, agent_id, mode, targets, token_hash, \
+                 (probe_id, tenant_id, env_id, agent_id, mode, max_targets, targets, token_hash, \
                   created_at, expires_at, revoked_at, status, result, updated_at) \
-                 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
             )
             .bind(&record.probe_id)
             .bind(&record.tenant_id)
             .bind(&record.env_id)
             .bind(&record.agent_id)
             .bind(record.mode.as_str())
+            .bind(record.max_targets as i32)
             .bind(targets)
             .bind(record.token_hash.to_vec())
             .bind(record.created_at)
@@ -375,7 +391,7 @@ mod pg {
 
         async fn get(&self, probe_id: &str) -> anyhow::Result<Option<TaskRecord>> {
             let row = sqlx::query_as::<_, TaskRow>(
-                "select probe_id, tenant_id, env_id, agent_id, mode, targets, token_hash, \
+                "select probe_id, tenant_id, env_id, agent_id, mode, max_targets, targets, token_hash, \
                  created_at, expires_at, revoked_at, status, result \
                  from light_probe_task where probe_id = $1",
             )
@@ -383,6 +399,18 @@ mod pg {
             .fetch_optional(&self.pool)
             .await?;
             row.map(row_to_record).transpose()
+        }
+
+        async fn list_recent(&self, limit: usize) -> anyhow::Result<Vec<TaskRecord>> {
+            let rows = sqlx::query_as::<_, TaskRow>(
+                "select probe_id, tenant_id, env_id, agent_id, mode, max_targets, targets, token_hash, \
+                 created_at, expires_at, revoked_at, status, result \
+                 from light_probe_task order by created_at desc limit $1",
+            )
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+            rows.into_iter().map(row_to_record).collect()
         }
 
         async fn active_task_counts(
@@ -426,7 +454,7 @@ mod pg {
                 return Ok(StartOutcome::Started);
             }
             let row = sqlx::query_as::<_, TaskRow>(
-                "select probe_id, tenant_id, env_id, agent_id, mode, targets, token_hash, \
+                "select probe_id, tenant_id, env_id, agent_id, mode, max_targets, targets, token_hash, \
                  created_at, expires_at, revoked_at, status, result \
                  from light_probe_task where probe_id = $1",
             )

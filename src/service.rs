@@ -1,7 +1,8 @@
 //! 任务生命周期（多租户共享）。
 //!
-//! 逻辑依据：`wist-design/doc/design/center/exposure-reachability-lighthouse.md`
-//! - 任务由 center 登记，token 只是短期取件号；范围（目标、模式、租户/环境/agent、有效期）在任务记录里；
+//! 逻辑依据：`wist-design/doc/design/center/exposure-reachability-lighthouse-plan.md`
+//! - 测试许可由灯塔出站向中心拉取（`[center]`），不再由 center 直连登记；
+//! - token 只是短期取件号；范围（目标、模式、租户/环境/agent、有效期）在任务记录里；
 //! - agent 认领必须与登记对象（tenant/env/agent）一致；
 //! - 目标地址只取认证会话观测到的源地址；v1 只做 TCP IPv4；
 //! - 同一任务重复认领幂等返回同一结果；过期/撤销拒绝；
@@ -16,9 +17,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, LimitsConfig};
-use crate::model::{ProbeResult, RegisterTaskRequest, RegisterTaskResponse};
+use crate::model::{Family, ProbeResult, ProbeTarget, Protocol, PulledTask, VantageKind};
 use crate::probe::{build_result, probe_targets};
-use crate::store::{RevokeOutcome, StartOutcome, TaskRecord, TaskStatus, TaskStore};
+use crate::store::{StartOutcome, TaskRecord, TaskStatus, TaskStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
@@ -124,15 +125,75 @@ fn decrement(map: &mut HashMap<String, u32>, key: &str) {
     }
 }
 
+/// agentd 认领时提交的发现端口列表的输入上限：超过时只取前 100 个（并记日志），
+/// 防止已认证但异常/恶意的 agent 用超大列表拖垮去重逻辑。
+const MAX_DISCOVERED_PORTS_INPUT: usize = 100;
+
+/// 认领时的有效探测目标：只来自 agentd 本次暴露面调查发现的监听端口。
+///
+/// 先按 [`MAX_DISCOVERED_PORTS_INPUT`] 截断输入列表，再去重（跳过 0），
+/// 最后按许可 `max_targets` 截断；没有可测端口则拒绝认领。
+fn claim_targets(
+    discovered_ports: &[u16],
+    max_targets: usize,
+) -> Result<Vec<ProbeTarget>, ServiceError> {
+    if discovered_ports.len() > MAX_DISCOVERED_PORTS_INPUT {
+        log::warn!(
+            "event=LightProbePortsInputTruncated submitted={} input_limit={}",
+            discovered_ports.len(),
+            MAX_DISCOVERED_PORTS_INPUT
+        );
+    }
+    let bounded = &discovered_ports[..discovered_ports.len().min(MAX_DISCOVERED_PORTS_INPUT)];
+    let mut ports: Vec<u16> = Vec::new();
+    for port in bounded {
+        if *port == 0 || ports.contains(port) {
+            continue;
+        }
+        ports.push(*port);
+    }
+    if ports.is_empty() {
+        return Err(ServiceError::InvalidInput(
+            "no discovered TCP listener ports to probe".into(),
+        ));
+    }
+    if ports.len() > max_targets {
+        log::warn!(
+            "event=LightProbePortsTruncated discovered={} max_targets={}",
+            ports.len(),
+            max_targets
+        );
+        ports.truncate(max_targets);
+    }
+    Ok(ports
+        .into_iter()
+        .map(|port| ProbeTarget {
+            proto: Protocol::Tcp,
+            family: Family::V4,
+            port,
+        })
+        .collect())
+}
+
 fn limiter_key(tenant_id: &str, agent_id: &str) -> String {
     format!("{tenant_id}/{agent_id}")
+}
+
+/// 从中心拉取一条许可后入账的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestOutcome {
+    /// 新任务已入账。
+    Inserted,
+    /// 同一 `probe_id` 已在账本（重复拉取），未覆盖。
+    AlreadyKnown,
 }
 
 pub struct Service {
     store: std::sync::Arc<dyn TaskStore>,
     vantage_id: String,
+    vantage_kind: VantageKind,
+    lighthouse_id: String,
     connect_timeout: Duration,
-    default_ttl_secs: u64,
     max_ttl_secs: u64,
     max_targets: usize,
     retention_after_expiry_secs: u64,
@@ -141,12 +202,13 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn new(vantage_id: String, config: &Config, store: std::sync::Arc<dyn TaskStore>) -> Self {
+    pub fn new(config: &Config, store: std::sync::Arc<dyn TaskStore>) -> Self {
         Self {
             store,
-            vantage_id,
+            vantage_id: config.vantage.id.trim().to_string(),
+            vantage_kind: config.vantage.kind,
+            lighthouse_id: config.vantage.lighthouse_id().trim().to_string(),
             connect_timeout: Duration::from_millis(config.probe.connect_timeout_ms),
-            default_ttl_secs: config.probe.default_task_ttl_secs,
             max_ttl_secs: config.probe.max_task_ttl_secs,
             max_targets: config.probe.max_targets_per_task,
             retention_after_expiry_secs: config.storage.retention_after_expiry_secs,
@@ -159,48 +221,117 @@ impl Service {
         self.store.kind()
     }
 
-    pub async fn register(
+    pub fn vantage_id(&self) -> &str {
+        &self.vantage_id
+    }
+
+    pub fn vantage_kind(&self) -> VantageKind {
+        self.vantage_kind
+    }
+
+    pub fn lighthouse_id(&self) -> &str {
+        &self.lighthouse_id
+    }
+
+    /// 把中心拉回来的一条测试许可入账。
+    ///
+    /// 幂等：同一 `probe_id` 已入账则返回 `AlreadyKnown`（不覆盖既有状态/结果）。
+    /// 许可必须属于本灯塔（lighthouse / vantage / kind 一致）；过期不入账。
+    pub async fn ingest_center_task(
         &self,
-        tenant_id: &str,
-        request: RegisterTaskRequest,
+        task: PulledTask,
         now: DateTime<Utc>,
-    ) -> Result<RegisterTaskResponse, ServiceError> {
-        let tenant_id = tenant_id.trim();
-        if tenant_id.is_empty() {
-            return Err(ServiceError::InvalidInput("tenant is required".into()));
+    ) -> Result<IngestOutcome, ServiceError> {
+        let probe_id = task.probe_id.trim().to_string();
+        if probe_id.is_empty() {
+            return Err(ServiceError::InvalidInput("probe_id is required".into()));
         }
-        let env_id = request.env_id.trim().to_string();
-        let agent_id = request.agent_id.trim().to_string();
+        if task.lighthouse_id.trim() != self.lighthouse_id {
+            return Err(ServiceError::InvalidInput(format!(
+                "task lighthouse_id {:?} does not match local {:?}",
+                task.lighthouse_id, self.lighthouse_id
+            )));
+        }
+        if task.vantage_id.trim() != self.vantage_id {
+            return Err(ServiceError::InvalidInput(format!(
+                "task vantage_id {:?} does not match local {:?}",
+                task.vantage_id, self.vantage_id
+            )));
+        }
+        if task.kind != self.vantage_kind {
+            return Err(ServiceError::InvalidInput(format!(
+                "task kind {:?} does not match local {:?}",
+                task.kind, self.vantage_kind
+            )));
+        }
+        let tenant_id = task.tenant_id.trim().to_string();
+        let env_id = task.env_id.trim().to_string();
+        let agent_id = task.agent_id.trim().to_string();
+        if tenant_id.is_empty() {
+            return Err(ServiceError::InvalidInput("tenant_id is required".into()));
+        }
         if env_id.is_empty() {
             return Err(ServiceError::InvalidInput("env_id is required".into()));
         }
         if agent_id.is_empty() {
             return Err(ServiceError::InvalidInput("agent_id is required".into()));
         }
-        if request.targets.is_empty() {
+        // 固定端口模式已删除：许可不得携带预置 targets；端口由 agentd 在认领时提交
+        // 本次暴露面调查发现的监听端口。
+        if !task.targets.is_empty() {
             return Err(ServiceError::InvalidInput(
-                "targets must not be empty".into(),
+                "fixed targets are not supported; ports are discovered by agentd at claim".into(),
             ));
         }
-        if request.targets.len() > self.max_targets {
-            return Err(ServiceError::InvalidInput(format!(
-                "too many targets (max {})",
-                self.max_targets
-            )));
-        }
-        for target in &request.targets {
-            if target.port == 0 {
+        // 许可携带的端口上限：缺省 / 超本地安全上限时回落本地 `max_targets_per_task`；
+        // 0 是非法值（拒绝而不是静默夹）。
+        let max_targets = match task.max_targets {
+            Some(0) => {
                 return Err(ServiceError::InvalidInput(
-                    "target port must be in 1..=65535".into(),
+                    "max_targets must be greater than 0".into(),
                 ));
             }
+            Some(limit) if limit > self.max_targets => {
+                log::warn!(
+                    "task {} max_targets {} exceeds local safety cap {}; clamped",
+                    probe_id,
+                    limit,
+                    self.max_targets
+                );
+                self.max_targets
+            }
+            Some(limit) => limit,
+            None => self.max_targets,
+        };
+        let probe_token = task.probe_token.trim();
+        if probe_token.is_empty() {
+            return Err(ServiceError::InvalidInput("probe_token is required".into()));
         }
-        let ttl_secs = request.ttl_seconds.unwrap_or(self.default_ttl_secs);
-        if ttl_secs == 0 || ttl_secs > self.max_ttl_secs {
-            return Err(ServiceError::InvalidInput(format!(
-                "ttl_seconds must be in 1..={}",
-                self.max_ttl_secs
-            )));
+        if task.expires_at <= now {
+            return Err(ServiceError::Expired);
+        }
+        let max_expiry = now + ChronoDuration::seconds(self.max_ttl_secs as i64);
+        let expires_at = if task.expires_at > max_expiry {
+            log::warn!(
+                "task {} expires_at {} exceeds max TTL; clamped to {}",
+                probe_id,
+                task.expires_at,
+                max_expiry
+            );
+            max_expiry
+        } else {
+            task.expires_at
+        };
+
+        // 幂等：同一 probe_id 已入账（重复拉取）→ 不覆盖，也不重复占配额/限流。
+        if self
+            .store
+            .get(&probe_id)
+            .await
+            .map_err(storage_error)?
+            .is_some()
+        {
+            return Ok(IngestOutcome::AlreadyKnown);
         }
 
         // 先限流（按租户），再做配额（未完成任务数）与落库。
@@ -217,7 +348,7 @@ impl Service {
         }
         let counts = self
             .store
-            .active_task_counts(tenant_id, &agent_id, now)
+            .active_task_counts(&tenant_id, &agent_id, now)
             .await
             .map_err(storage_error)?;
         if self.limits.max_active_tasks_per_tenant > 0
@@ -232,28 +363,15 @@ impl Service {
         }
 
         self.purge(now).await;
-        let probe_id = loop {
-            let candidate = format!("prb_{}", random_hex(12));
-            if self
-                .store
-                .get(&candidate)
-                .await
-                .map_err(storage_error)?
-                .is_none()
-            {
-                break candidate;
-            }
-        };
-        let token = format!("plt_{}", random_hex(24));
-        let expires_at = now + ChronoDuration::seconds(ttl_secs as i64);
         let record = TaskRecord {
-            probe_id: probe_id.clone(),
-            tenant_id: tenant_id.to_string(),
+            probe_id,
+            tenant_id,
             env_id,
             agent_id,
-            mode: request.mode,
-            targets: request.targets,
-            token_hash: token_hash(&token),
+            mode: task.mode,
+            max_targets,
+            targets: task.targets,
+            token_hash: token_hash(probe_token),
             created_at: now,
             expires_at,
             revoked_at: None,
@@ -261,34 +379,17 @@ impl Service {
             result: None,
         };
         self.store.insert(record).await.map_err(storage_error)?;
-        Ok(RegisterTaskResponse {
-            probe_id,
-            token,
-            expires_at,
-        })
-    }
-
-    pub async fn revoke(
-        &self,
-        tenant_id: &str,
-        probe_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), ServiceError> {
-        match self
-            .store
-            .revoke(tenant_id.trim(), probe_id, now)
-            .await
-            .map_err(storage_error)?
-        {
-            RevokeOutcome::Revoked => Ok(()),
-            RevokeOutcome::NotFound => Err(ServiceError::NotFound),
-        }
+        Ok(IngestOutcome::Inserted)
     }
 
     /// 认领并执行探测。
     ///
     /// 校验顺序：认证对象（tenant/env/agent）→ 撤销/过期 → token → 已完成后幂等返回 →
     /// 限流/并发配额 → 原子切到 probing → 探测 → 落结果。
+    ///
+    /// 待探测端口只来自 `discovered_ports`（agentd 本次暴露面调查在本机发现的监听端口）：
+    /// 先按输入上限（[`MAX_DISCOVERED_PORTS_INPUT`]）截断、去重，再按许可 `max_targets` 截断；
+    /// 一个端口都没有则拒绝认领（不兼容许可预置 targets）。
     #[allow(clippy::too_many_arguments)]
     pub async fn claim(
         &self,
@@ -297,9 +398,26 @@ impl Service {
         agent_id: &str,
         probe_id: &str,
         token: &str,
+        discovered_ports: &[u16],
         observed_ip: IpAddr,
         now: DateTime<Utc>,
     ) -> Result<ProbeResult, ServiceError> {
+        // 限流先于任何存储访问（purge / get）：认证身份已由 handler 从 mTLS 证书解析，
+        // 不能因为令牌错 / probe_id 不存在就绕过限流去打数据库。
+        let tenant = tenant_id.trim();
+        let agent = agent_id.trim();
+        let agent_key = limiter_key(tenant, agent);
+        {
+            let mut rate = self.rate.lock().expect("lock rate");
+            if !rate.allow(
+                &format!("claim:{tenant}/{agent}"),
+                self.limits.claims_per_agent_per_minute,
+                Duration::from_secs(60),
+                Instant::now(),
+            ) {
+                return Err(ServiceError::RateLimited);
+            }
+        }
         self.purge(now).await;
         let record = self
             .store
@@ -332,20 +450,10 @@ impl Service {
             TaskStatus::Pending => {}
         }
 
-        let tenant = record.tenant_id.as_str();
-        let agent = record.agent_id.as_str();
-        let agent_key = limiter_key(tenant, agent);
-        {
-            let mut rate = self.rate.lock().expect("lock rate");
-            if !rate.allow(
-                &format!("claim:{tenant}/{agent}"),
-                self.limits.claims_per_agent_per_minute,
-                Duration::from_secs(60),
-                Instant::now(),
-            ) {
-                return Err(ServiceError::RateLimited);
-            }
-        }
+        // 先算出本次要探测的目标（只来自 agentd 提交的发现端口）。
+        // 放在配额/状态切换之前：目标不合法时直接拒，不把任务留在 probing。
+        let targets = claim_targets(discovered_ports, record.max_targets)?;
+
         {
             let mut rate = self.rate.lock().expect("lock rate");
             if !rate.try_acquire_probe(tenant, &agent_key, &self.limits) {
@@ -379,7 +487,7 @@ impl Service {
         }
 
         let started_at = Utc::now();
-        let results = probe_targets(observed_ip, &record.targets, self.connect_timeout).await;
+        let results = probe_targets(observed_ip, &targets, self.connect_timeout).await;
         let finished_at = Utc::now();
         let result = build_result(
             probe_id,
@@ -387,6 +495,7 @@ impl Service {
             &record.env_id,
             &record.agent_id,
             &self.vantage_id,
+            self.vantage_kind,
             record.mode,
             observed_ip,
             results,
@@ -403,6 +512,17 @@ impl Service {
     fn release_agent(&self, agent_key: &str, tenant: &str) {
         let mut rate = self.rate.lock().expect("lock rate");
         rate.release_probe(tenant, agent_key);
+    }
+
+    /// 最近的任务记录（只读控制台用）：先按保留期清理，再按创建时间降序返回最多 `limit` 条。
+    pub async fn recent_records(
+        &self,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TaskRecord>, ServiceError> {
+        self.purge(now).await;
+        let limit = limit.clamp(1, 200);
+        self.store.list_recent(limit).await.map_err(storage_error)
     }
 
     async fn purge(&self, now: DateTime<Utc>) {
@@ -436,12 +556,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("system random source");
-    hex::encode(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,29 +579,29 @@ id = "vantage-test-1"
     }
 
     fn service() -> Service {
-        Service::new(
-            "vantage-test-1".into(),
-            &config(),
-            Arc::new(MemoryStore::new()),
-        )
+        Service::new(&config(), Arc::new(MemoryStore::new()))
     }
 
-    fn request(port: u16) -> RegisterTaskRequest {
-        RegisterTaskRequest {
+    fn pulled(probe_id: &str, token: &str, now: DateTime<Utc>) -> PulledTask {
+        PulledTask {
+            probe_id: probe_id.into(),
+            lighthouse_id: "vantage-test-1".into(),
+            vantage_id: "vantage-test-1".into(),
+            kind: VantageKind::Internet,
+            tenant_id: "tenant-a".into(),
             env_id: "env-dev".into(),
             agent_id: "agent-1".into(),
             mode: ProbeMode::ExistingListener,
-            targets: vec![ProbeTarget {
-                proto: Protocol::Tcp,
-                family: Family::V4,
-                port,
-            }],
-            ttl_seconds: Some(60),
+            max_targets: None,
+            targets: vec![],
+            probe_token: token.into(),
+            created_at: Some(now),
+            expires_at: now + ChronoDuration::seconds(60),
         }
     }
 
     #[tokio::test]
-    async fn register_claim_is_idempotent_and_checks_identity() {
+    async fn ingest_claim_is_idempotent_and_checks_identity() {
         let svc = service();
         let now = Utc::now();
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -500,18 +614,25 @@ id = "vantage-test-1"
             }
         });
 
-        let registered = svc
-            .register("tenant-a", request(port), now)
-            .await
-            .expect("register");
+        let task = pulled("prb_a", "plt_a", now);
+        assert_eq!(
+            svc.ingest_center_task(task.clone(), now).await,
+            Ok(IngestOutcome::Inserted)
+        );
+        // 重复拉取幂等。
+        assert_eq!(
+            svc.ingest_center_task(task, now).await,
+            Ok(IngestOutcome::AlreadyKnown)
+        );
 
         assert_eq!(
             svc.claim(
                 "tenant-b",
                 "env-dev",
                 "agent-1",
-                &registered.probe_id,
-                &registered.token,
+                "prb_a",
+                "plt_a",
+                &[port],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -523,8 +644,9 @@ id = "vantage-test-1"
                 "tenant-a",
                 "env-dev",
                 "agent-other",
-                &registered.probe_id,
-                &registered.token,
+                "prb_a",
+                "plt_a",
+                &[port],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -536,8 +658,9 @@ id = "vantage-test-1"
                 "tenant-a",
                 "env-dev",
                 "agent-1",
-                &registered.probe_id,
+                "prb_a",
                 "plt_wrong",
+                &[port],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -550,8 +673,9 @@ id = "vantage-test-1"
                 "tenant-a",
                 "env-dev",
                 "agent-1",
-                &registered.probe_id,
-                &registered.token,
+                "prb_a",
+                "plt_a",
+                &[port],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -560,14 +684,16 @@ id = "vantage-test-1"
         assert_eq!(first.targets[0].outcome, TargetOutcome::Reachable);
         assert_eq!(first.observed_source_ip, "127.0.0.1");
         assert_eq!(first.vantage_id, "vantage-test-1");
+        assert_eq!(first.vantage_kind, VantageKind::Internet);
 
         let second = svc
             .claim(
                 "tenant-a",
                 "env-dev",
                 "agent-1",
-                &registered.probe_id,
-                &registered.token,
+                "prb_a",
+                "plt_a",
+                &[port],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -580,18 +706,25 @@ id = "vantage-test-1"
     async fn expired_and_revoked_tasks_are_rejected() {
         let svc = service();
         let now = Utc::now();
-        let registered = svc
-            .register("tenant-a", request(1), now)
+        let mut past = pulled("prb_expired", "plt_e", now);
+        past.expires_at = now - ChronoDuration::seconds(1);
+        assert_eq!(
+            svc.ingest_center_task(past, now).await,
+            Err(ServiceError::Expired)
+        );
+
+        svc.ingest_center_task(pulled("prb_b", "plt_b", now), now)
             .await
-            .expect("register");
+            .expect("ingest");
         let later = now + ChronoDuration::seconds(61);
         assert_eq!(
             svc.claim(
                 "tenant-a",
                 "env-dev",
                 "agent-1",
-                &registered.probe_id,
-                &registered.token,
+                "prb_b",
+                "plt_b",
+                &[443],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 later,
             )
@@ -599,57 +732,87 @@ id = "vantage-test-1"
             Err(ServiceError::Expired)
         );
 
-        let registered = svc
-            .register("tenant-a", request(1), now)
+        svc.ingest_center_task(pulled("prb_c", "plt_c", now), now)
             .await
-            .expect("register");
-        svc.revoke("tenant-a", &registered.probe_id, now)
+            .expect("ingest");
+        svc.store
+            .revoke("tenant-a", "prb_c", now)
             .await
-            .expect("revoke");
+            .expect("revoke in store");
         assert_eq!(
             svc.claim(
                 "tenant-a",
                 "env-dev",
                 "agent-1",
-                &registered.probe_id,
-                &registered.token,
+                "prb_c",
+                "plt_c",
+                &[443],
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
             .await,
             Err(ServiceError::Revoked)
         );
-        assert_eq!(
-            svc.revoke("tenant-b", &registered.probe_id, now).await,
-            Err(ServiceError::NotFound)
-        );
     }
 
     #[tokio::test]
-    async fn register_validates_targets_and_ttl() {
+    async fn ingest_validates_scope_and_targets() {
         let svc = service();
         let now = Utc::now();
-        let mut bad = request(443);
-        bad.targets.clear();
+
+        // 固定端口模式已删除：任何带预置 targets 的许可都被拒绝（不再兼容）。
+        let mut fixed = pulled("prb_1", "plt_1", now);
+        fixed.mode = ProbeMode::TestListener;
+        fixed.targets = vec![ProbeTarget {
+            proto: Protocol::Tcp,
+            family: Family::V4,
+            port: 443,
+        }];
         assert!(matches!(
-            svc.register("tenant-a", bad, now).await,
+            svc.ingest_center_task(fixed, now).await,
             Err(ServiceError::InvalidInput(_))
         ));
-        let mut bad = request(0);
+        // 空 targets（发现模式）才接受。
+        let discovered = pulled("prb_discovered", "plt_d", now);
+        assert_eq!(
+            svc.ingest_center_task(discovered, now).await,
+            Ok(IngestOutcome::Inserted)
+        );
+        // 许可 max_targets == 0 非法。
+        let mut zero_cap = pulled("prb_zero_cap", "plt_zero_cap", now);
+        zero_cap.max_targets = Some(0);
         assert!(matches!(
-            svc.register("tenant-a", bad.clone(), now).await,
+            svc.ingest_center_task(zero_cap, now).await,
             Err(ServiceError::InvalidInput(_))
         ));
-        bad = request(443);
-        bad.ttl_seconds = Some(10_000);
+        let mut wrong_lighthouse = pulled("prb_3", "plt_3", now);
+        wrong_lighthouse.lighthouse_id = "other".into();
         assert!(matches!(
-            svc.register("tenant-a", bad, now).await,
+            svc.ingest_center_task(wrong_lighthouse, now).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        let mut wrong_kind = pulled("prb_4", "plt_4", now);
+        wrong_kind.kind = VantageKind::Internal;
+        assert!(matches!(
+            svc.ingest_center_task(wrong_kind, now).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        let mut wrong_vantage = pulled("prb_4b", "plt_4b", now);
+        wrong_vantage.vantage_id = "vantage-other".into();
+        assert!(matches!(
+            svc.ingest_center_task(wrong_vantage, now).await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        let mut no_token = pulled("prb_5", " ", now);
+        no_token.probe_token = " ".into();
+        assert!(matches!(
+            svc.ingest_center_task(no_token, now).await,
             Err(ServiceError::InvalidInput(_))
         ));
     }
 
     #[tokio::test]
-    async fn per_tenant_register_rate_limit_and_agent_task_quota() {
+    async fn per_tenant_ingest_rate_limit_and_agent_task_quota() {
         let mut cfg = config();
         cfg.limits = LimitsConfig {
             register_per_tenant_per_minute: 2,
@@ -657,21 +820,24 @@ id = "vantage-test-1"
             max_active_tasks_per_agent: 100,
             ..LimitsConfig::default()
         };
-        let svc = Service::new("vantage-test-1".into(), &cfg, Arc::new(MemoryStore::new()));
+        let svc = Service::new(&cfg, Arc::new(MemoryStore::new()));
         let now = Utc::now();
 
-        svc.register("tenant-a", request(443), now)
+        svc.ingest_center_task(pulled("prb_r1", "plt_1", now), now)
             .await
             .expect("first");
-        svc.register("tenant-a", request(443), now)
+        svc.ingest_center_task(pulled("prb_r2", "plt_2", now), now)
             .await
             .expect("second");
         assert_eq!(
-            svc.register("tenant-a", request(443), now).await,
+            svc.ingest_center_task(pulled("prb_r3", "plt_3", now), now)
+                .await,
             Err(ServiceError::RateLimited)
         );
         // 另一个租户不受影响。
-        assert!(svc.register("tenant-b", request(443), now).await.is_ok());
+        let mut other = pulled("prb_r4", "plt_4", now);
+        other.tenant_id = "tenant-b".into();
+        assert!(svc.ingest_center_task(other, now).await.is_ok());
 
         let mut quota_cfg = config();
         quota_cfg.limits = LimitsConfig {
@@ -681,31 +847,74 @@ id = "vantage-test-1"
             ..LimitsConfig::default()
         };
         quota_cfg.storage = StorageConfig::default();
-        let quota_svc = Service::new(
-            "vantage-test-1".into(),
-            &quota_cfg,
-            Arc::new(MemoryStore::new()),
-        );
+        let quota_svc = Service::new(&quota_cfg, Arc::new(MemoryStore::new()));
         quota_svc
-            .register("tenant-a", request(443), now)
+            .ingest_center_task(pulled("prb_q1", "plt_1", now), now)
             .await
             .expect("first");
         quota_svc
-            .register("tenant-a", request(443), now)
+            .ingest_center_task(pulled("prb_q2", "plt_2", now), now)
             .await
             .expect("second");
         assert_eq!(
-            quota_svc.register("tenant-a", request(443), now).await,
+            quota_svc
+                .ingest_center_task(pulled("prb_q3", "plt_3", now), now)
+                .await,
             Err(ServiceError::QuotaExceeded)
         );
-        let mut other_agent = request(443);
+        let mut other_agent = pulled("prb_q4", "plt_4", now);
         other_agent.agent_id = "agent-2".into();
-        assert!(
-            quota_svc
-                .register("tenant-a", other_agent, now)
-                .await
-                .is_ok()
+        assert!(quota_svc.ingest_center_task(other_agent, now).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ingest_clamps_expiry_to_max_ttl() {
+        let svc = service();
+        let now = Utc::now();
+        let mut task = pulled("prb_long", "plt_long", now);
+        task.expires_at = now + ChronoDuration::seconds(10_000);
+        svc.ingest_center_task(task, now).await.expect("ingest");
+        // 上限是 900s（max_task_ttl_secs）：在 now+1000s 已过期。
+        assert_eq!(
+            svc.claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_long",
+                "plt_long",
+                &[1],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now + ChronoDuration::seconds(1_000),
+            )
+            .await,
+            Err(ServiceError::Expired)
         );
+    }
+
+    #[tokio::test]
+    async fn recent_records_are_newest_first_and_limited() {
+        let svc = service();
+        let now = Utc::now();
+        svc.ingest_center_task(pulled("prb_old", "plt_1", now), now)
+            .await
+            .expect("old");
+        let later = now + ChronoDuration::seconds(1);
+        svc.ingest_center_task(pulled("prb_new", "plt_2", now), later)
+            .await
+            .expect("new");
+        let records = svc
+            .recent_records(10, later + ChronoDuration::seconds(1))
+            .await
+            .expect("records");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].probe_id, "prb_new");
+        assert_eq!(records[1].probe_id, "prb_old");
+        let limited = svc
+            .recent_records(1, later + ChronoDuration::seconds(1))
+            .await
+            .expect("limited");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].probe_id, "prb_new");
     }
 
     #[tokio::test]
@@ -715,25 +924,26 @@ id = "vantage-test-1"
             claims_per_agent_per_minute: 2,
             ..LimitsConfig::default()
         };
-        let svc = Service::new("vantage-test-1".into(), &cfg, Arc::new(MemoryStore::new()));
+        let svc = Service::new(&cfg, Arc::new(MemoryStore::new()));
         let now = Utc::now();
         let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = closed.local_addr().unwrap().port();
         drop(closed);
 
         for i in 0..3 {
-            let registered = svc
-                .register("tenant-a", request(port), now)
+            let probe_id = format!("prb_{i}");
+            let token = format!("plt_{i}");
+            svc.ingest_center_task(pulled(&probe_id, &token, now), now)
                 .await
-                .expect("register");
-            // 绕过登记配额：每次换 agent 但认领仍用它自己。
+                .expect("ingest");
             let result = svc
                 .claim(
                     "tenant-a",
                     "env-dev",
                     "agent-1",
-                    &registered.probe_id,
-                    &registered.token,
+                    &probe_id,
+                    &token,
+                    &[port],
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     now,
                 )
@@ -744,5 +954,108 @@ id = "vantage-test-1"
                 assert_eq!(result, Err(ServiceError::RateLimited));
             }
         }
+    }
+
+    /// 许可 `targets` 为空 = 由暴露面调查发现的端口：认领时提交发现端口，灯塔只探测它们。
+    #[tokio::test]
+    async fn discovered_ports_claim_probes_agent_reported_listeners() {
+        let svc = service();
+        let now = Utc::now();
+        let open = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let open_port = open.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = open.accept().await {
+                drop(stream);
+            }
+        });
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let permit = pulled("prb_disc", "plt_disc", now);
+        svc.ingest_center_task(permit, now)
+            .await
+            .expect("ingest discovered permit");
+
+        // 没发现任何端口：拒绝，不进入 probing。
+        assert!(matches!(
+            svc.claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_disc",
+                "plt_disc",
+                &[],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+
+        // 发现到的端口被探测（去重）：open 可达、closed refused。
+        let result = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_disc",
+                "plt_disc",
+                &[open_port, open_port, closed_port],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim discovered");
+        assert_eq!(result.targets.len(), 2, "{result:?}");
+        assert_eq!(result.targets[0].port, open_port);
+        assert_eq!(result.targets[0].outcome, TargetOutcome::Reachable);
+        assert_eq!(result.targets[1].port, closed_port);
+        assert_eq!(result.targets[1].outcome, TargetOutcome::Refused);
+
+        // 许可携带 max_targets：发现端口超限时按许可上限截断。
+        let mut capped = pulled("prb_cap", "plt_cap", now);
+        capped.max_targets = Some(1);
+        svc.ingest_center_task(capped, now)
+            .await
+            .expect("ingest capped permit");
+        let capped_result = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_cap",
+                "plt_cap",
+                &[open_port, closed_port],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim capped");
+        assert_eq!(capped_result.targets.len(), 1, "{capped_result:?}");
+        assert_eq!(capped_result.targets[0].port, open_port);
+    }
+
+    #[test]
+    fn claim_targets_bounds_input_and_dedupes() {
+        // 超过输入上限 100：只取前 100 个端口。
+        let ports: Vec<u16> = (0u16..150).map(|i| 1000 + i).collect();
+        let targets = claim_targets(&ports, 200).unwrap();
+        assert_eq!(targets.len(), 100);
+        assert_eq!(targets[0].port, 1000);
+        assert_eq!(targets[99].port, 1099);
+
+        // 跳过 0 并去重。
+        let targets = claim_targets(&[0, 443, 443, 80], 10).unwrap();
+        let ports: Vec<u16> = targets.iter().map(|target| target.port).collect();
+        assert_eq!(ports, vec![443, 80]);
+
+        // 全 0 等价于没有可测端口。
+        assert!(matches!(
+            claim_targets(&[0, 0], 10),
+            Err(ServiceError::InvalidInput(_))
+        ));
     }
 }

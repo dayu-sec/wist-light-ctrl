@@ -2,23 +2,24 @@
 
 灯塔服务控制面（`wist-light` 套件）：多租户共享的暴露面可达性探测服务。
 
-- 设计文档：`dayu-sec/wist-design` → `doc/design/center/exposure-reachability-lighthouse.md`
-- 配套仓库：`wist-light-web`（运维控制台）、`wist-light-stack`（部署栈）
+- 设计文档：`dayu-sec/wist-design` → `doc/design/center/exposure-reachability-lighthouse.md` / `exposure-reachability-lighthouse-plan.md`
+- 配套控制台：`wist-gateway-web` 的「灯塔探测」页（经网关管理面代理）；`wist-light-stack`（部署栈）
 
 ## 当前状态
 
 已实现：
 
 - 配置加载与 `${SEC_...}` 展开（TOML，参数或 `WIST_LIGHT_CONFIG`，缺省 `/etc/wist-light/wist-light-ctrl.toml`）
-- 多租户 mTLS：agent 证书按其 URI SAN 租户选 CA 验链（`spiffe://<tenant>/<env>/agent/<id>`）；
-  center 服务证书走独立 CA-I，按 `wist://service/<name>` 登记表限定租户与 scope
-- center 任务登记/撤销、agent 认领与 TCP IPv4 握手即断探测（`probe-tasks` / `probe-tasks:claim`）
-- 任务生命周期：一次性 token、过期/撤销、幂等重复认领、身份绑定
+- 多租户 agent mTLS：agent 证书按其 URI SAN 租户选 CA 验链（`spiffe://<tenant>/<env>/agent/<id>`）
+- 向中心拉取测试许可（`[center]`，复用 gateway 节点 mTLS 认证）：启动注册灯塔节点，周期性拉取发给自己的许可
+- agent 认领与 TCP IPv4 握手即断探测（`probe-tasks:claim`）；结果带 `vantage_id` / `vantage_kind`
+- 任务生命周期：一次性 token、过期、幂等重复认领、身份绑定
 - 账本：Postgres（`[storage] database_url`，含迁移）或内存
 - 每租户 / 每 agent 限流与并发/未完成任务配额
 - `GET /livez`、`GET /healthz`（可独立部署明文探活监听 `server.health_listen_addr`）
+- 内部明文只读 API（同 `health_listen_addr`，不对外发布）：`GET /api/v1/admin/probe-records?limit=50`，由 `wist-gateway` 管理面代理（`GET /api/v1/admin/light/probe-records`）给 `wist-gateway-web` 的「灯塔探测」页展示（不包含取件号 / token 摘要）；需要 `Authorization: Bearer <server.admin_token>`，未配置令牌则接口关闭（fail-closed）
 
-后续：`test_listener` agent 侧配合、多 vantage 运维面、web 控制台任务视图等。
+后续：`test_listener` agent 侧配合、多 vantage 运维面等。
 
 ## 配置
 

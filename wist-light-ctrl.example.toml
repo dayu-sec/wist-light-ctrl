@@ -9,10 +9,17 @@ listen_addr = "127.0.0.1:19500"
 # 明文探活监听（只服务 /livez、/healthz）；mTLS 下供编排/反代探活。留空不启用。
 health_listen_addr = "127.0.0.1:19501"
 public_base_url = "https://light.example.com"
+# 运维控制台只读 API（/api/v1/admin/probe-records）的管理令牌（Bearer）。
+# 缺省 = 只读 API 关闭；密钥文件写 `admin_token` 时这里用 `${SEC_ADMIN_TOKEN}`。
+admin_token = "${SEC_ADMIN_TOKEN}"
 
 [vantage]
 # 每个实例一个 vantage 身份（多 vantage 部署时全局唯一）。
 id = "vantage-dev-1"
+# 灯塔 vantage 类型：internet（共享互联网灯塔）/ internal（gateway-stack 办公灯塔）。
+kind = "internet"
+# 向中心拉许可时用的灯塔节点 id；缺省 = id。
+# lighthouse_id = "vantage-dev-1"
 
 [probe]
 # 单目标 TCP connect 超时（毫秒）。
@@ -38,17 +45,23 @@ max_active_tasks_per_agent = 8
 # 过期后保留多久（秒），用于幂等重试与生命周期。
 retention_after_expiry_secs = 300
 
-# 多租户 mTLS 身份：配置了才启用（未配置时业务 API 全部拒绝）。
+# 向中心拉取测试许可（复用 gateway 节点 mTLS 认证）。配置了才执行；
+# 启动时先向中心注册灯塔节点，再按 poll_interval_seconds 拉取发给自己的许可。
+# [center]
+# endpoint = "https://center.example.com:3100"
+# client_cert_path = "/etc/wist-light-center/gateway-client.crt.pem"
+# client_key_path = "/etc/wist-light-center/gateway-client.key.pem"
+# ca_file = "/etc/wist-light-center/server-ca.pem"
+# poll_interval_seconds = 2
+# timeout_seconds = 10
+# register_on_start = true
+# public_endpoint = "https://light.example.com:19500"   # 缺省 = server.public_base_url
+# public_ca_path = "/etc/wist-light-identity/server-ca.pem"  # 可选：上报给 agentd 的信任锚
+
+# 多租户 agent mTLS 身份：配置了才启用（未配置时认领 API 全部拒绝）。
 # [identity]
 # server_cert_path = "/etc/wist-light-identity/server.crt.pem"
 # server_key_path = "/etc/wist-light-identity/server.key.pem"
-# center_ca_path = "/etc/wist-light-identity/center-ca.pem"
-#
-# # center 服务登记表：服务证书 URI SAN `wist://service/<service>` → 租户 + scope
-# [[identity.centers]]
-# service = "wist-center"
-# tenant_id = "tenant-a"
-# scopes = ["probe:write"]
 #
 # # 按租户的 agent CA 信任锚（agent URI SAN `spiffe://<tenant>/<env>/agent/<agent_id>`）
 # [[identity.tenant_agent_cas]]

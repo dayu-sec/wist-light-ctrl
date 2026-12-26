@@ -1,19 +1,20 @@
 //! `wist-light-ctrl` 进程入口。
 //!
-//! 配置了 `[identity]` 时以严格 mTLS 服务（同一监听同时接受 center 服务证书与
-//! 按租户 CA 验链的 agent 证书）；未配置时降级为明文但所有业务 API 因无已验证身份而拒绝。
+//! 配置了 `[identity]` 时以严格 mTLS 服务（只接受按租户 CA 验链的 agent 证书）；
+//! 配置了 `[center]` 时启动后台拉取任务：先向中心注册灯塔节点，再周期拉取发给自己的测试许可。
 
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::ConnectInfo;
 use hyper_util::rt::TokioIo;
 use tokio_rustls::TlsAcceptor;
 use wist_light_ctrl::api::{AppState, health_router, router};
+use wist_light_ctrl::center_pull::run_loop;
 use wist_light_ctrl::config::Config;
-use wist_light_ctrl::identity::ClientIdentity;
 use wist_light_ctrl::service::Service;
 use wist_light_ctrl::store::{MemoryStore, TaskStore};
 
@@ -27,18 +28,58 @@ async fn main() -> anyhow::Result<()> {
 
     let store = build_store(&config).await?;
     log::info!("task store: {}", store.kind());
-    let service = Arc::new(Service::new(config.vantage.id.clone(), &config, store));
-    let centers = config
-        .identity
-        .as_ref()
-        .map(|identity| identity.center_registry())
-        .unwrap_or_default();
+    let service = Arc::new(Service::new(&config, store));
     let state = AppState::new(
-        service,
+        service.clone(),
         config.vantage.id.clone(),
+        config.vantage.kind,
         env!("CARGO_PKG_VERSION"),
-        centers,
+        config.server.admin_token.clone(),
     );
+
+    if let Some(center) = config.center.as_ref() {
+        let public_endpoint = center
+            .public_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| config.server.public_base_url.trim().to_string());
+        let ca_pem = match center.public_ca_path.as_ref() {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(pem) => Some(pem),
+                Err(err) => {
+                    log::warn!("read lighthouse public CA {} failed: {err}", path.display());
+                    None
+                }
+            },
+            None => None,
+        };
+        let interval = Duration::from_secs(center.poll_interval_seconds);
+        let register_on_start = center.register_on_start;
+        log::info!(
+            "center pull enabled: endpoint={} lighthouse_id={} vantage_id={} kind={} interval={}s register_on_start={}",
+            center.endpoint.trim(),
+            config.vantage.lighthouse_id(),
+            config.vantage.id,
+            config.vantage.kind.as_str(),
+            center.poll_interval_seconds,
+            register_on_start
+        );
+        tokio::spawn(run_loop(
+            service,
+            center.clone(),
+            config.vantage.lighthouse_id().trim().to_string(),
+            config.vantage.id.clone(),
+            config.vantage.kind,
+            interval,
+            public_endpoint,
+            ca_pem,
+            register_on_start,
+        ));
+    } else {
+        log::warn!("[center] not configured: lighthouse will not pull test permits");
+    }
 
     let listener = tokio::net::TcpListener::bind(&listen_addr)
         .await
@@ -57,8 +98,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = router(state);
     log::info!(
-        "wist-light-ctrl starting: listen={listen_addr} vantage={} version={} mtls={}",
+        "wist-light-ctrl starting: listen={listen_addr} vantage={} kind={} version={} mtls={}",
         config.vantage.id,
+        config.vantage.kind.as_str(),
         env!("CARGO_PKG_VERSION"),
         config.identity.is_some(),
     );
@@ -145,11 +187,11 @@ async fn serve_tls(
                             return;
                         }
                     };
-                    let identity = match wist_light_ctrl::tls::peer_identity(tls_stream.get_ref().1) {
-                        Ok(identity) => identity,
+                    let agent = match wist_light_ctrl::tls::peer_identity(tls_stream.get_ref().1) {
+                        Ok(agent) => agent,
                         Err(err) => {
                             log::warn!(
-                                "verified client certificate from {peer_addr} has no usable identity: {err}"
+                                "verified client certificate from {peer_addr} has no usable agent identity: {err}"
                             );
                             return;
                         }
@@ -158,17 +200,10 @@ async fn serve_tls(
                     let service = hyper::service::service_fn(
                         move |mut request: hyper::Request<hyper::body::Incoming>| {
                             let app = app.clone();
-                            let identity = identity.clone();
+                            let agent = agent.clone();
                             async move {
                                 request.extensions_mut().insert(ConnectInfo(peer_addr));
-                                match identity {
-                                    ClientIdentity::Agent(agent) => {
-                                        request.extensions_mut().insert(agent);
-                                    }
-                                    ClientIdentity::Center(center) => {
-                                        request.extensions_mut().insert(center);
-                                    }
-                                }
+                                request.extensions_mut().insert(agent);
                                 tower::ServiceExt::oneshot(app, request).await
                             }
                         },

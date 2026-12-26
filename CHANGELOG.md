@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## [Unreleased]
+
+### 新增
+
+- 测试许可改由灯塔出站向中心拉取：新增 `[center]` 配置（`endpoint` / 客户端证书或
+  `credential_json_path` / `ca_file` / `poll_interval_seconds` / `timeout_seconds` /
+  `register_on_start` / `public_endpoint` / `public_ca_path`）；启动时向中心注册灯塔节点
+  （`POST /api/v1/gateway/lighthouse/nodes`），按周期拉取发给自己的许可并落账；
+  移除 center 服务直连登记接口与旧 `identity.centers` 配置（agent 多租户 mTLS 保留）。
+- 支持 `[vantage].kind`（`internet` / `internal`）与 `lighthouse_id`；探测结果带
+  `vantage_id` / `vantage_kind`，vantage 类型随许可校验。
+- 发现端口式认领（路线 A）：`ClaimRequest` 新增可选 `ports`，只探测 agentd 提交的发现端口
+  （跳过 0、去重、输入上限 100、按许可 `max_targets` 与本地 `probe.max_targets_per_task`
+  取小截断）；空列表拒绝认领。**不再兼容许可预置 `targets`**（入账即拒）。
+- 许可携带 `max_targets`（中心 `[light].max_targets` 随拉取响应下发；新增迁移
+  `0002_max_targets.sql`）；`max_targets=0` 拒绝，超过本地安全上限时夹紧。
+- 只读运维 API（内部明文 `health_listen_addr`，不对外发布）：`GET /api/v1/admin/probe-records?limit=`
+  （需 `server.admin_token` Bearer，未配置 fail-closed；不返回取件号 / token 摘要；pending 不展示
+  targets，done 回填实测 targets）。
+
+### 安全
+
+- 认领路由请求体上限 8KB；认领限流前移到任何存储访问（purge / get）之前；
+  `probe-records` 响应 `Cache-Control: no-store`。
+
+### 测试
+
+- 新增中心拉取 / 灯塔注册 / 发现端口认领与截断 / 固定 targets 拒收 / 过期与撤销 /
+  限流与配额 / 超大请求体 / 运维只读 API 鉴权与令牌脱敏等测试。
+
 ## [0.1.0] - 2026-12-16
 
 - 初始化 `wist-light-ctrl` 骨架：配置加载、`/livez`、`/healthz`。

@@ -18,14 +18,14 @@ async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 env_logger = "0.11"
-getrandom = "0.3"
-hex = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 log = "0.4"
 # `${SEC_...}` 展开：与 wist-hub / wist-evidence / wist-center 同一套口径。
 orion-sec = "0.7"
 orion-variate = "0.14"
+# 向中心拉取测试许可（gateway 节点 mTLS）。
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 # mTLS：多租户 agent CA 信任锚 + center 服务证书。
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = "1"

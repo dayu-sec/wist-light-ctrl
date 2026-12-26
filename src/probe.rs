@@ -6,21 +6,31 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use tokio::net::TcpStream;
 
-use crate::model::{ProbeMode, ProbeResult, ProbeTarget, TargetOutcome, TargetResult};
+use crate::model::{ProbeMode, ProbeResult, ProbeTarget, TargetOutcome, TargetResult, VantageKind};
 
-/// 对一个源 IP 上的全部目标逐个做 TCP connect。
+/// 对源 IP 上的全部目标**并发**做 TCP connect（只握手即断）。
 ///
-/// 返回逐目标结果；单个目标失败不影响其它目标。
+/// 并发的原因：串行时 N 个超时目标最坏要 N × timeout；agentd 的认领请求超时
+/// （默认 15s）会先到，灯塔已经进入 probing、agentd 却拿到超时 —— 明明测了却只能报 unknown。
+/// 返回结果保持 `targets` 的输入顺序。
 pub async fn probe_targets(
     observed_ip: IpAddr,
     targets: &[ProbeTarget],
     timeout: Duration,
 ) -> Vec<TargetResult> {
-    let mut results = Vec::with_capacity(targets.len());
-    for target in targets {
-        results.push(probe_one(observed_ip, *target, timeout).await);
+    let mut set = tokio::task::JoinSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        let target = *target;
+        set.spawn(async move { (index, probe_one(observed_ip, target, timeout).await) });
     }
-    results
+    let mut pairs: Vec<(usize, TargetResult)> = Vec::with_capacity(targets.len());
+    while let Some(joined) = set.join_next().await {
+        if let Ok(pair) = joined {
+            pairs.push(pair);
+        }
+    }
+    pairs.sort_by_key(|(index, _)| *index);
+    pairs.into_iter().map(|(_, result)| result).collect()
 }
 
 async fn probe_one(observed_ip: IpAddr, target: ProbeTarget, timeout: Duration) -> TargetResult {
@@ -87,6 +97,7 @@ pub fn build_result(
     env_id: &str,
     agent_id: &str,
     vantage_id: &str,
+    vantage_kind: VantageKind,
     mode: ProbeMode,
     observed_ip: IpAddr,
     targets: Vec<TargetResult>,
@@ -99,6 +110,7 @@ pub fn build_result(
         env_id: env_id.to_string(),
         agent_id: agent_id.to_string(),
         vantage_id: vantage_id.to_string(),
+        vantage_kind,
         mode,
         observed_source_ip: observed_ip.to_string(),
         targets,
@@ -149,5 +161,47 @@ mod tests {
         .await;
         assert_eq!(results[0].outcome, TargetOutcome::Reachable);
         assert_eq!(results[1].outcome, TargetOutcome::Refused);
+    }
+
+    /// 并发探测后结果仍按输入的 targets 顺序返回（报告行顺序不能乱）。
+    #[tokio::test]
+    async fn concurrent_probes_keep_target_order() {
+        let open_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let open_port = open_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                match open_listener.accept().await {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let targets: Vec<ProbeTarget> = [open_port, closed_port, open_port]
+            .into_iter()
+            .map(|port| ProbeTarget {
+                proto: Protocol::Tcp,
+                family: Family::V4,
+                port,
+            })
+            .collect();
+        let results = probe_targets(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &targets,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].port, open_port);
+        assert_eq!(results[0].outcome, TargetOutcome::Reachable);
+        assert_eq!(results[1].port, closed_port);
+        assert_eq!(results[1].outcome, TargetOutcome::Refused);
+        assert_eq!(results[2].port, open_port);
+        assert_eq!(results[2].outcome, TargetOutcome::Reachable);
     }
 }

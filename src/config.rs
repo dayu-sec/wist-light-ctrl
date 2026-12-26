@@ -4,8 +4,8 @@
 //! 1. **`${SEC_XXX}` 由本服务展开**：先查 `WIST_LIGHT_SEC_FILE` 指向的 YAML（缺省
 //!    `~/.galaxy/sec_value.yml`），再用进程环境变量覆盖；展开后仍有占位符就拒绝启动
 //!    （fail-closed，绝不把 `${...}` 当字面值用）；
-//! 2. **身份锚点来自配置**：`[identity]` 里是服务器证书、center 服务 CA、center 登记表
-//!    与按租户的 agent CA 信任锚；缺省不启用 mTLS（API 因缺少已验证身份而全部拒绝）。
+//! 2. **身份锚点来自配置**：`[identity]` 里是服务端证书与按租户的 agent CA 信任锚；
+//!    `[center]` 是本节点作为 gateway 节点向中心拉取测试许可的 mTLS 材料。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use orion_sec::{SecFileFmt, load_sec_dict, load_secfile_by};
 use orion_variate::vars::{EnvChecker, EnvDict, EnvEvaluable, ValueType};
 use serde::Deserialize;
 
-use crate::identity::{CenterGrant, CenterRegistry};
+use crate::model::VantageKind;
 
 /// 密钥文件路径的环境变量名。
 const SEC_FILE_ENV: &str = "WIST_LIGHT_SEC_FILE";
@@ -35,6 +35,10 @@ pub struct Config {
     /// 配置了才启用 mTLS；未配置时服务可启动，但所有 API 因无已验证身份而拒绝。
     #[serde(default)]
     pub identity: Option<IdentityConfig>,
+    /// 向中心拉取测试许可（新模型）：本节点复用 gateway 节点认证出站拉取。
+    /// 缺省 = 不拉取。
+    #[serde(default)]
+    pub center: Option<CenterPullConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -42,12 +46,17 @@ pub struct Config {
 pub struct ServerConfig {
     /// API 监听地址（配置了 `[identity]` 时是 mTLS 监听）。
     pub listen_addr: String,
-    /// 明文探活监听地址（只服务 `/livez`、`/healthz`；mTLS 下供编排/反代探活）。
+    /// 明文内部监听地址：`/livez`、`/healthz` 与只读运维 API（不对外发布）。
     #[serde(default)]
     pub health_listen_addr: Option<String>,
     /// 对外基址（OpenAPI servers / 探活用）。
     #[serde(default)]
     pub public_base_url: String,
+    /// 运维只读 API（`/api/v1/admin/probe-records`）的管理令牌（Bearer）。
+    /// 建议写 `${SEC_ADMIN_TOKEN}`（gateway-stack 与网关共用同一把）；
+    /// 缺省 / 空 = 只读 API 关闭（fail-closed，不泄露探测记录）。
+    #[serde(default)]
+    pub admin_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -55,6 +64,68 @@ pub struct ServerConfig {
 pub struct VantageConfig {
     /// 这个实例的 vantage 身份（多 vantage 时每个实例唯一）。
     pub id: String,
+    /// 灯塔 vantage 类型：`internet` / `internal`（缺省 `internet`）。
+    #[serde(default)]
+    pub kind: VantageKind,
+    /// 灯塔节点 id（向中心拉许可时用）；缺省 = `id`。
+    #[serde(default)]
+    pub lighthouse_id: Option<String>,
+}
+
+impl VantageConfig {
+    pub fn lighthouse_id(&self) -> &str {
+        self.lighthouse_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.id)
+    }
+}
+
+/// 向中心拉取测试许可（复用 gateway 节点的 mTLS 认证）。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CenterPullConfig {
+    /// 中心网关面基址（如 `https://center.example:3100`）。
+    pub endpoint: String,
+    /// 本节点作为 gateway 节点的 mTLS 客户端证书/私钥（CA-G 签，URI SAN `wist://gateway/<id>`）。
+    /// 可改用 `credential_json_path`（直接读 gwlinkd 的 `credential.json`）。
+    #[serde(default)]
+    pub client_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub client_key_path: Option<PathBuf>,
+    /// gwlinkd 身份文件（`credential.json`：`bundle.certificate` + `private_key_pem`）路径。
+    /// 与 `client_cert_path` / `client_key_path` 二选一；两者都配时以本项为准。
+    #[serde(default)]
+    pub credential_json_path: Option<PathBuf>,
+    /// 中心服务端信任锚（PEM）；缺省 = 系统根。
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// 拉取轮询间隔（秒；默认 2，夹 1..=60）。
+    #[serde(default = "default_center_poll_interval_secs")]
+    pub poll_interval_seconds: u64,
+    /// HTTP 超时（秒；默认 10，夹 1..=60）。
+    #[serde(default = "default_center_timeout_seconds")]
+    pub timeout_seconds: u64,
+    /// 启动后先向中心注册灯塔节点（默认 true）。
+    #[serde(default = "default_true")]
+    pub register_on_start: bool,
+    /// 注册上报给中心、供 agentd 关联的对外地址；缺省 = `server.public_base_url`。
+    #[serde(default)]
+    pub public_endpoint: Option<String>,
+    /// 注册上报给中心的灯塔服务器信任锚（PEM 文件路径，可选）。
+    #[serde(default)]
+    pub public_ca_path: Option<PathBuf>,
+}
+
+fn default_center_poll_interval_secs() -> u64 {
+    2
+}
+fn default_center_timeout_seconds() -> u64 {
+    10
+}
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -189,26 +260,9 @@ pub struct IdentityConfig {
     pub server_cert_path: PathBuf,
     /// 本服务私钥（PEM，0600）。
     pub server_key_path: PathBuf,
-    /// 内部服务 CA（CA-I）：center 服务客户端证书的信任锚。
-    pub center_ca_path: PathBuf,
-    /// center 服务登记表（服务名 → 租户 / scope）。
-    #[serde(default)]
-    pub centers: Vec<CenterServiceConfig>,
     /// 按租户的 agent CA 信任锚（每个租户可多份 CA 用于轮换，放同一 PEM 文件）。
     #[serde(default)]
     pub tenant_agent_cas: Vec<TenantAgentCaConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct CenterServiceConfig {
-    /// 服务证书 URI SAN `wist://service/<service>` 里的服务名。
-    pub service: String,
-    /// 该 center 服务身份限定的租户。
-    pub tenant_id: String,
-    /// 允许的 scope 列表（如 `probe:write`）。
-    #[serde(default)]
-    pub scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -218,16 +272,6 @@ pub struct TenantAgentCaConfig {
     pub tenant_id: String,
     /// 该租户 agent CA 信任锚 PEM 路径。
     pub ca_path: PathBuf,
-}
-
-impl IdentityConfig {
-    pub fn center_registry(&self) -> CenterRegistry {
-        CenterRegistry::from_grants(self.centers.iter().map(|center| CenterGrant {
-            service: center.service.clone(),
-            tenant_id: center.tenant_id.clone(),
-            scopes: center.scopes.clone(),
-        }))
-    }
 }
 
 impl Config {
@@ -272,8 +316,25 @@ impl Config {
                 .parse::<std::net::SocketAddr>()
                 .with_context(|| format!("invalid server.health_listen_addr: {health_addr}"))?;
         }
+        if let Some(admin_token) = self.server.admin_token.as_deref() {
+            if admin_token.trim().is_empty() {
+                bail!("server.admin_token must not be blank when set");
+            }
+            if admin_token.trim().len() < 8 {
+                bail!("server.admin_token is too short (min 8 chars)");
+            }
+        }
         if self.vantage.id.trim().is_empty() {
             bail!("vantage.id is required");
+        }
+        validate_identifier("vantage.id", self.vantage.id.trim())?;
+        if let Some(lighthouse_id) = self.vantage.lighthouse_id.as_deref()
+            && lighthouse_id.trim().is_empty()
+        {
+            bail!("vantage.lighthouse_id must not be blank when set");
+        }
+        if let Some(lighthouse_id) = self.vantage.lighthouse_id.as_deref() {
+            validate_identifier("vantage.lighthouse_id", lighthouse_id.trim())?;
         }
         if self.probe.connect_timeout_ms == 0 {
             bail!("probe.connect_timeout_ms must be > 0");
@@ -292,36 +353,98 @@ impl Config {
         if let Some(identity) = &self.identity {
             validate_identity(identity)?;
         }
+        if let Some(center) = &self.center {
+            validate_center(center, &self.server.public_base_url)?;
+        }
         Ok(())
     }
+}
+
+fn validate_identifier(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        bail!("{label} is required");
+    }
+    if value.len() > 128 {
+        bail!("{label} is too long (max 128 bytes)");
+    }
+    if !value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
+    {
+        bail!("{label} contains unsupported characters: {value:?}");
+    }
+    Ok(())
+}
+
+fn validate_center(center: &CenterPullConfig, public_base_url: &str) -> anyhow::Result<()> {
+    let endpoint = center.endpoint.trim();
+    if endpoint.is_empty() {
+        bail!("center.endpoint is required");
+    }
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+        bail!("center.endpoint must start with http:// or https://");
+    }
+    let json_path = center.credential_json_path.as_deref();
+    if let Some(path) = json_path
+        && path.as_os_str().is_empty()
+    {
+        bail!("center.credential_json_path must not be blank when set");
+    }
+    let has_credential_json = json_path
+        .filter(|path| !path.as_os_str().is_empty())
+        .is_some();
+    let cert_set = center
+        .client_cert_path
+        .as_deref()
+        .is_some_and(|path| !path.as_os_str().is_empty());
+    let key_set = center
+        .client_key_path
+        .as_deref()
+        .is_some_and(|path| !path.as_os_str().is_empty());
+    if !has_credential_json {
+        if cert_set != key_set {
+            bail!("center.client_cert_path and center.client_key_path must be set together");
+        }
+        if !cert_set {
+            bail!(
+                "center.credential_json_path or center.client_cert_path + center.client_key_path is required"
+            );
+        }
+    }
+    if let Some(path) = center.ca_file.as_ref()
+        && path.as_os_str().is_empty()
+    {
+        bail!("center.ca_file must not be blank when set");
+    }
+    if center.poll_interval_seconds == 0 || center.poll_interval_seconds > 60 {
+        bail!("center.poll_interval_seconds must be in 1..=60");
+    }
+    if center.timeout_seconds == 0 || center.timeout_seconds > 60 {
+        bail!("center.timeout_seconds must be in 1..=60");
+    }
+    if center.register_on_start {
+        let configured = center
+            .public_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| public_base_url.trim());
+        if configured.is_empty() {
+            bail!(
+                "center.public_endpoint or server.public_base_url is required when center.register_on_start = true"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn validate_identity(identity: &IdentityConfig) -> anyhow::Result<()> {
     for (label, path) in [
         ("identity.server_cert_path", &identity.server_cert_path),
         ("identity.server_key_path", &identity.server_key_path),
-        ("identity.center_ca_path", &identity.center_ca_path),
     ] {
         if path.as_os_str().is_empty() {
             bail!("{label} is required");
-        }
-    }
-    if identity.centers.is_empty() {
-        bail!("identity.centers must not be empty");
-    }
-    let mut services = HashSet::new();
-    for center in &identity.centers {
-        if center.service.trim().is_empty() {
-            bail!("identity.centers[].service is required");
-        }
-        if center.tenant_id.trim().is_empty() {
-            bail!("identity.centers[].tenant_id is required");
-        }
-        if center.scopes.is_empty() {
-            bail!("identity.centers[].scopes must not be empty");
-        }
-        if !services.insert(center.service.trim().to_string()) {
-            bail!("duplicate center service: {}", center.service);
         }
     }
     if identity.tenant_agent_cas.is_empty() {
@@ -395,20 +518,30 @@ listen_addr = "0.0.0.0:19500"
 
 [vantage]
 id = "vantage-prod-1"
+kind = "internal"
 
 [identity]
 server_cert_path = "/etc/wist-light/tls/server.crt.pem"
 server_key_path = "/etc/wist-light/tls/server.key.pem"
-center_ca_path = "/etc/wist-light/tls/center-ca.pem"
-
-[[identity.centers]]
-service = "wist-center"
-tenant_id = "tenant-a"
-scopes = ["probe:write"]
 
 [[identity.tenant_agent_cas]]
 tenant_id = "tenant-a"
 ca_path = "/etc/wist-light/trust/tenant-a-agent-ca.pem"
+"#;
+
+    const WITH_CENTER: &str = r#"
+[server]
+listen_addr = "0.0.0.0:19500"
+public_base_url = "https://light.example.com"
+
+[vantage]
+id = "internet"
+kind = "internet"
+
+[center]
+endpoint = "https://center.example:3100"
+client_cert_path = "/etc/wist-light/center-client.crt.pem"
+client_key_path = "/etc/wist-light/center-client.key.pem"
 "#;
 
     #[test]
@@ -416,27 +549,111 @@ ca_path = "/etc/wist-light/trust/tenant-a-agent-ca.pem"
         let config = Config::parse(EXAMPLE).expect("parse");
         assert_eq!(config.server.listen_addr, "127.0.0.1:19500");
         assert_eq!(config.vantage.id, "vantage-dev-1");
+        assert_eq!(config.vantage.kind, VantageKind::Internet);
+        assert_eq!(config.vantage.lighthouse_id(), "vantage-dev-1");
         assert_eq!(config.probe, ProbeConfig::default());
         assert_eq!(config.limits, LimitsConfig::default());
         assert_eq!(config.storage, StorageConfig::default());
         assert!(config.identity.is_none());
+        assert!(config.center.is_none());
     }
 
     #[test]
-    fn parses_identity_and_builds_center_registry() {
+    fn parses_identity_vantage_kind_and_tenant_agent_cas() {
         let config = Config::parse(WITH_IDENTITY).expect("parse");
+        assert_eq!(config.vantage.kind, VantageKind::Internal);
         let identity = config.identity.expect("identity");
-        let registry = identity.center_registry();
-        let grant = registry.get("wist-center").expect("grant");
-        assert_eq!(grant.tenant_id, "tenant-a");
-        assert!(grant.has_scope("probe:write"));
         assert_eq!(identity.tenant_agent_cas.len(), 1);
+        assert_eq!(identity.tenant_agent_cas[0].tenant_id, "tenant-a");
+    }
+
+    #[test]
+    fn parses_center_pull_config_with_defaults() {
+        let config = Config::parse(WITH_CENTER).expect("parse");
+        let center = config.center.expect("center");
+        assert_eq!(center.endpoint, "https://center.example:3100");
+        assert_eq!(center.poll_interval_seconds, 2);
+        assert_eq!(center.timeout_seconds, 10);
+        assert!(center.register_on_start);
+        assert!(center.public_endpoint.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_center_pull_config() {
+        let bad_endpoint = WITH_CENTER.replace("https://center.example:3100", "center.example");
+        assert!(Config::parse(&bad_endpoint).is_err());
+        let zero_interval = format!("{WITH_CENTER}\npoll_interval_seconds = 0\n");
+        assert!(Config::parse(&zero_interval).is_err());
+        let no_public =
+            WITH_CENTER.replace("public_base_url = \"https://light.example.com\"\n", "");
+        assert!(
+            Config::parse(&no_public).is_err(),
+            "register_on_start needs an advertised endpoint"
+        );
+        let fixed = WITH_CENTER
+            .replace("public_base_url = \"https://light.example.com\"\n", "")
+            .replace(
+                "endpoint = \"https://center.example:3100\"",
+                "endpoint = \"https://center.example:3100\"\nregister_on_start = false",
+            );
+        assert!(Config::parse(&fixed).is_ok());
+    }
+
+    #[test]
+    fn rejects_blank_or_short_admin_token() {
+        let blank = EXAMPLE.replace(
+            "listen_addr = \"127.0.0.1:19500\"",
+            "listen_addr = \"127.0.0.1:19500\"\nadmin_token = \"   \"",
+        );
+        assert!(Config::parse(&blank).is_err());
+        let short = EXAMPLE.replace(
+            "listen_addr = \"127.0.0.1:19500\"",
+            "listen_addr = \"127.0.0.1:19500\"\nadmin_token = \"short\"",
+        );
+        assert!(Config::parse(&short).is_err());
+        let ok = EXAMPLE.replace(
+            "listen_addr = \"127.0.0.1:19500\"",
+            "listen_addr = \"127.0.0.1:19500\"\nadmin_token = \"strong-admin-token\"",
+        );
+        assert!(Config::parse(&ok).is_ok());
     }
 
     #[test]
     fn rejects_blank_vantage_id() {
         let text = EXAMPLE.replace("vantage-dev-1", " ");
         assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn lighthouse_id_defaults_to_vantage_id_and_rejects_blank() {
+        let config = Config::parse(EXAMPLE).expect("parse");
+        assert_eq!(config.vantage.lighthouse_id(), "vantage-dev-1");
+        let explicit = EXAMPLE.replace(
+            "id = \"vantage-dev-1\"",
+            "id = \"vantage-dev-1\"\nkind = \"internal\"\nlighthouse_id = \"internal-gw-1\"",
+        );
+        let config = Config::parse(&explicit).expect("parse explicit");
+        assert_eq!(config.vantage.kind, VantageKind::Internal);
+        assert_eq!(config.vantage.lighthouse_id(), "internal-gw-1");
+        let bad = EXAMPLE.replace(
+            "id = \"vantage-dev-1\"",
+            "id = \"vantage-dev-1\"\nlighthouse_id = \"   \"",
+        );
+        assert!(Config::parse(&bad).is_err());
+        let bad_chars = EXAMPLE.replace("vantage-dev-1", "vantage dev/1");
+        assert!(
+            Config::parse(&bad_chars).is_err(),
+            "vantage id 只允许 [A-Za-z0-9._:-]（与中心登记校验同口径）"
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_center_pull_identity() {
+        let cert_only = WITH_CENTER.replace(
+            "client_key_path = \"/etc/wist-light/center-client.key.pem\"\n",
+            "",
+        );
+        assert!(Config::parse(&cert_only).is_err());
     }
 
     #[test]
@@ -453,12 +670,7 @@ ca_path = "/etc/wist-light/trust/tenant-a-agent-ca.pem"
     }
 
     #[test]
-    fn rejects_identity_without_centers_or_tenant_cas() {
-        let no_centers = WITH_IDENTITY.replace(
-            "[[identity.centers]]\nservice = \"wist-center\"\ntenant_id = \"tenant-a\"\nscopes = [\"probe:write\"]\n",
-            "",
-        );
-        assert!(Config::parse(&no_centers).is_err());
+    fn rejects_identity_without_tenant_agent_cas() {
         let no_agents = WITH_IDENTITY.replace(
             "[[identity.tenant_agent_cas]]\ntenant_id = \"tenant-a\"\nca_path = \"/etc/wist-light/trust/tenant-a-agent-ca.pem\"\n",
             "",
