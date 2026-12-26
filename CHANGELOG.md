@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## [Unreleased]
+## [0.2.0-alpha] - 2026-12-26
 
 ### 新增
 
