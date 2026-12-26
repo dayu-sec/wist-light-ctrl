@@ -83,6 +83,42 @@ pub struct ClaimRequest {
     /// 不带任何端口则拒绝认领。许可预置 `targets` 已不再支持。
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// 路径绑定验证：agentd 临时监听的端口 + 一次性 nonce。
+    ///
+    /// 灯塔从认证会话观测到的源 IP 连 `binding.port`，用 nonce 做挑战应答；
+    /// 成功说明“这个源 IP 当前的流量确实能回到 agentd 自身”（仅该端口）。
+    #[serde(default)]
+    pub binding: Option<BindingClaim>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingClaim {
+    pub port: u16,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingOutcome {
+    /// 挑战应答成功：从灯塔 vantage 到观测源 IP:port 的路径到达了 agentd 自身。
+    Verified,
+    /// TCP 连上了，但对方无法完成本次 nonce 挑战（A 上是别的服务/别的映射）。
+    Unauthenticated,
+    /// 连不上（拒绝 / 不可达 / 网络错误）。
+    Unreachable,
+    /// 连接 / 挑战超时。
+    Timeout,
+    /// 观测源地址不是 IPv4（当前无法验证）。
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingResult {
+    pub port: u16,
+    pub outcome: BindingOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +156,9 @@ pub struct ProbeResult {
     /// 灯塔从本次认证连接观测到的源地址（TCP IPv4 探测目标）。
     pub observed_source_ip: String,
     pub targets: Vec<TargetResult>,
+    /// 路径绑定验证结果（agentd 未提交 `binding` 时缺省为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<BindingResult>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
 }

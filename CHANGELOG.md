@@ -19,6 +19,11 @@
 - 只读运维 API（内部明文 `health_listen_addr`，不对外发布）：`GET /api/v1/admin/probe-records?limit=`
   （需 `server.admin_token` Bearer，未配置 fail-closed；不返回取件号 / token 摘要；pending 不展示
   targets，done 回填实测 targets）。
+- 路径绑定验证（binding）：`ClaimRequest` 新增可选 `binding: {port, nonce}`；灯塔从认证会话
+  观测到的源 IP 连该端口做一次性 HMAC-SHA256 挑战应答，结果写入
+  `ProbeResult.binding: {port, outcome}`（`verified` / `unauthenticated` / `unreachable` /
+  `timeout` / `unsupported`）；非法 `binding`（port 0 / nonce 非 16..=128 hex）在状态切换前拒收，
+  验证失败不影响端口探测本身。
 
 ### 安全
 
@@ -29,6 +34,8 @@
 
 - 新增中心拉取 / 灯塔注册 / 发现端口认领与截断 / 固定 targets 拒收 / 过期与撤销 /
   限流与配额 / 超大请求体 / 运维只读 API 鉴权与令牌脱敏等测试。
+- 新增路径绑定验证测试：挑战应答成功（verified）/ 答复不匹配（unauthenticated） /
+  验证端口无监听（unreachable/timeout）/ 非法 binding 在状态切换前拒绝且任务仍可认领。
 
 ## [0.1.0] - 2026-12-16
 

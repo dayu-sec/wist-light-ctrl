@@ -17,8 +17,10 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, LimitsConfig};
-use crate::model::{Family, ProbeResult, ProbeTarget, Protocol, PulledTask, VantageKind};
-use crate::probe::{build_result, probe_targets};
+use crate::model::{
+    BindingClaim, Family, ProbeResult, ProbeTarget, Protocol, PulledTask, VantageKind,
+};
+use crate::probe::{build_result, probe_targets, verify_binding};
 use crate::store::{StartOutcome, TaskRecord, TaskStatus, TaskStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +175,25 @@ fn claim_targets(
             port,
         })
         .collect())
+}
+
+fn validate_binding(binding: Option<BindingClaim>) -> Result<Option<BindingClaim>, ServiceError> {
+    let Some(mut claim) = binding else {
+        return Ok(None);
+    };
+    if claim.port == 0 {
+        return Err(ServiceError::InvalidInput(
+            "binding.port must be in 1..=65535".into(),
+        ));
+    }
+    let nonce = claim.nonce.trim().to_string();
+    if nonce.len() < 16 || nonce.len() > 128 || !nonce.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(ServiceError::InvalidInput(
+            "binding.nonce must be 16..=128 hex characters".into(),
+        ));
+    }
+    claim.nonce = nonce;
+    Ok(Some(claim))
 }
 
 fn limiter_key(tenant_id: &str, agent_id: &str) -> String {
@@ -399,6 +420,7 @@ impl Service {
         probe_id: &str,
         token: &str,
         discovered_ports: &[u16],
+        binding: Option<BindingClaim>,
         observed_ip: IpAddr,
         now: DateTime<Utc>,
     ) -> Result<ProbeResult, ServiceError> {
@@ -453,6 +475,8 @@ impl Service {
         // 先算出本次要探测的目标（只来自 agentd 提交的发现端口）。
         // 放在配额/状态切换之前：目标不合法时直接拒，不把任务留在 probing。
         let targets = claim_targets(discovered_ports, record.max_targets)?;
+        // 路径绑定验证参数同样在状态切换前校验（非法则不消耗配额/不置 probing）。
+        let binding = validate_binding(binding)?;
 
         {
             let mut rate = self.rate.lock().expect("lock rate");
@@ -487,9 +511,27 @@ impl Service {
         }
 
         let started_at = Utc::now();
-        let results = probe_targets(observed_ip, &targets, self.connect_timeout).await;
+        let binding_fut = async {
+            match binding.as_ref() {
+                Some(claim) => Some(
+                    verify_binding(
+                        observed_ip,
+                        &record.probe_id,
+                        claim.port,
+                        &claim.nonce,
+                        self.connect_timeout,
+                    )
+                    .await,
+                ),
+                None => None,
+            }
+        };
+        let (binding_result, results) = tokio::join!(
+            binding_fut,
+            probe_targets(observed_ip, &targets, self.connect_timeout)
+        );
         let finished_at = Utc::now();
-        let result = build_result(
+        let mut result = build_result(
             probe_id,
             &record.tenant_id,
             &record.env_id,
@@ -502,6 +544,7 @@ impl Service {
             started_at,
             finished_at,
         );
+        result.binding = binding_result;
 
         let complete_result = self.store.complete(probe_id, &result, finished_at).await;
         self.release_agent(&agent_key, tenant);
@@ -560,7 +603,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::config::{Config, LimitsConfig, StorageConfig};
-    use crate::model::{Family, ProbeMode, ProbeTarget, Protocol, TargetOutcome};
+    use crate::model::{BindingOutcome, Family, ProbeMode, ProbeTarget, Protocol, TargetOutcome};
+    use crate::probe::binding_mac;
     use crate::store::MemoryStore;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
@@ -633,6 +677,7 @@ id = "vantage-test-1"
                 "prb_a",
                 "plt_a",
                 &[port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -647,6 +692,7 @@ id = "vantage-test-1"
                 "prb_a",
                 "plt_a",
                 &[port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -661,6 +707,7 @@ id = "vantage-test-1"
                 "prb_a",
                 "plt_wrong",
                 &[port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -676,6 +723,7 @@ id = "vantage-test-1"
                 "prb_a",
                 "plt_a",
                 &[port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -694,6 +742,7 @@ id = "vantage-test-1"
                 "prb_a",
                 "plt_a",
                 &[port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -725,6 +774,7 @@ id = "vantage-test-1"
                 "prb_b",
                 "plt_b",
                 &[443],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 later,
             )
@@ -747,6 +797,7 @@ id = "vantage-test-1"
                 "prb_c",
                 "plt_c",
                 &[443],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -883,6 +934,7 @@ id = "vantage-test-1"
                 "prb_long",
                 "plt_long",
                 &[1],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now + ChronoDuration::seconds(1_000),
             )
@@ -944,6 +996,7 @@ id = "vantage-test-1"
                     &probe_id,
                     &token,
                     &[port],
+                    None,
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     now,
                 )
@@ -988,6 +1041,7 @@ id = "vantage-test-1"
                 "prb_disc",
                 "plt_disc",
                 &[],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -1004,6 +1058,7 @@ id = "vantage-test-1"
                 "prb_disc",
                 "plt_disc",
                 &[open_port, open_port, closed_port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -1029,6 +1084,7 @@ id = "vantage-test-1"
                 "prb_cap",
                 "plt_cap",
                 &[open_port, closed_port],
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -1057,5 +1113,155 @@ id = "vantage-test-1"
             claim_targets(&[0, 0], 10),
             Err(ServiceError::InvalidInput(_))
         ));
+    }
+
+    async fn spawn_binding_responder(nonce: &str, correct: bool) -> u16 {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind binding responder");
+        let port = listener.local_addr().unwrap().port();
+        let nonce = nonce.to_string();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let challenge = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                let reply = if correct {
+                    format!("OK {}\n", binding_mac(&nonce, &challenge))
+                } else {
+                    "NOPE\n".to_string()
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn binding_check_verifies_path_and_reports_outcomes() {
+        let svc = service();
+        let now = Utc::now();
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let nonce = "0123456789abcdef0123456789abcdef".to_string();
+
+        // 挑战应答成功 -> verified。
+        let ok_port = spawn_binding_responder(&nonce, true).await;
+        svc.ingest_center_task(pulled("prb_bind_ok", "plt_bind_ok", now), now)
+            .await
+            .expect("ingest");
+        let verified = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_bind_ok",
+                "plt_bind_ok",
+                &[closed_port],
+                Some(BindingClaim {
+                    port: ok_port,
+                    nonce: nonce.clone(),
+                }),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim verified");
+        let binding = verified.binding.expect("binding result");
+        assert_eq!(binding.outcome, BindingOutcome::Verified);
+        assert_eq!(binding.port, ok_port);
+
+        // 连上但答复不是正确 MAC -> unauthenticated。
+        let bad_port = spawn_binding_responder(&nonce, false).await;
+        svc.ingest_center_task(pulled("prb_bind_bad", "plt_bind_bad", now), now)
+            .await
+            .expect("ingest");
+        let bad = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_bind_bad",
+                "plt_bind_bad",
+                &[closed_port],
+                Some(BindingClaim {
+                    port: bad_port,
+                    nonce: nonce.clone(),
+                }),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim bad");
+        assert_eq!(
+            bad.binding.expect("binding").outcome,
+            BindingOutcome::Unauthenticated
+        );
+
+        // 验证端口没人监听 -> unreachable/timeout，但不影响探测本身。
+        svc.ingest_center_task(pulled("prb_bind_closed", "plt_bind_closed", now), now)
+            .await
+            .expect("ingest");
+        let closed_result = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_bind_closed",
+                "plt_bind_closed",
+                &[closed_port],
+                Some(BindingClaim {
+                    port: closed_port,
+                    nonce,
+                }),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim closed");
+        assert!(matches!(
+            closed_result.binding.expect("binding").outcome,
+            BindingOutcome::Unreachable | BindingOutcome::Timeout
+        ));
+
+        // 非法 binding 在状态切换前拒绝，任务仍可正常认领。
+        svc.ingest_center_task(pulled("prb_bind_invalid", "plt_bind_invalid", now), now)
+            .await
+            .expect("ingest");
+        assert!(matches!(
+            svc.claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_bind_invalid",
+                "plt_bind_invalid",
+                &[closed_port],
+                Some(BindingClaim {
+                    port: 0,
+                    nonce: "0123456789abcdef".into(),
+                }),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await,
+            Err(ServiceError::InvalidInput(_))
+        ));
+        let retry = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_bind_invalid",
+                "plt_bind_invalid",
+                &[closed_port],
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim after invalid binding");
+        assert!(retry.binding.is_none());
     }
 }
