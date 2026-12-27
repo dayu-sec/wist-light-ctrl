@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.4.0-alpha] - 2026-12-27
+
+### 变更
+
+- 单任务目标端口上限默认提升到 256：`probe.max_targets_per_task` 默认 256、发现端口输入上限
+  100 → 256，迁移 `0004_max_targets_default_256.sql` 同步数据库默认值；许可 `max_targets` 超过
+  本地安全上限（256）时夹紧。一次调查最多可测 256 个监听端口。
+- 观测源 IP 支持双栈监听的 IPv4-mapped IPv6 地址（`::ffff:a.b.c.d`）归一为 IPv4：
+  `observed_source_ip` 与探测 / 路径绑定口径一致，agentd 可正确判定 `direct_interface`。
+
 ## [0.3.0-alpha] - 2026-12-27
 
 ### 新增
