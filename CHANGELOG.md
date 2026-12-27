@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## [0.5.1-alpha] - 2026-12-28
+
+### 修复
+
+- 互联网灯塔（`kind = "internet"`）不再上报灯塔侧网段：`[vantage].network` 仅对 `internal`
+  灯塔生效，internet 灯塔解析时忽略该字段并打告警（兼容旧配置）；`CenterPullClient` 注册请求体
+  也不携带 `network`。避免云主机默认路由网卡私网被显示成
+  `internet（灯塔侧 10.168.0.0/24 → 本机 …）`。
+
 ## [0.5.0-alpha] - 2026-12-28
 
 ### 新增
