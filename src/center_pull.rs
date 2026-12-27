@@ -76,6 +76,8 @@ pub struct CenterPullClient {
     lighthouse_id: String,
     vantage_id: String,
     kind: VantageKind,
+    /// 灯塔侧网段（可选；入命令 `lighthouses[]` 供报告明确「与哪个网络之间」）。
+    network: Option<String>,
 }
 
 impl CenterPullClient {
@@ -84,6 +86,7 @@ impl CenterPullClient {
         lighthouse_id: &str,
         vantage_id: &str,
         kind: VantageKind,
+        network: Option<&str>,
     ) -> anyhow::Result<Self> {
         let combined = load_identity_pem(config)?;
         let identity = reqwest::Identity::from_pem(combined.as_bytes())
@@ -108,7 +111,8 @@ impl CenterPullClient {
             lighthouse_id,
             vantage_id,
             kind,
-        ))
+        )
+        .with_network(network))
     }
 
     /// 测试 / 自定义 HTTP 客户端入口。
@@ -125,7 +129,17 @@ impl CenterPullClient {
             lighthouse_id: lighthouse_id.into(),
             vantage_id: vantage_id.into(),
             kind,
+            network: None,
         }
+    }
+
+    /// 设置灯塔侧网段（空白/None = 不上报）。
+    pub fn with_network(mut self, network: Option<&str>) -> Self {
+        self.network = network
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        self
     }
 
     /// 向中心注册 / 更新本灯塔节点（地址、vantage、kind）。
@@ -134,13 +148,17 @@ impl CenterPullClient {
         public_endpoint: &str,
         ca_pem: Option<&str>,
     ) -> anyhow::Result<()> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "lighthouse_id": self.lighthouse_id,
             "kind": self.kind.as_str(),
             "vantage_id": self.vantage_id,
             "endpoint": public_endpoint,
             "ca_pem": ca_pem,
         });
+        // 旧中心请求体是 `deny_unknown_fields`：没有网段时不发这个键，保持兼容。
+        if let Some(network) = self.network.as_deref() {
+            body["network"] = serde_json::Value::String(network.to_string());
+        }
         let url = format!("{}/api/v1/gateway/lighthouse/nodes", self.endpoint);
         let response = self
             .http
@@ -187,6 +205,10 @@ impl CenterPullClient {
     pub fn vantage_id(&self) -> &str {
         &self.vantage_id
     }
+
+    pub fn network(&self) -> Option<&str> {
+        self.network.as_deref()
+    }
 }
 
 /// 拉一次并写入本地账本（测试与轮询循环共用）。返回 `(新入账数, 已存在数)`。
@@ -223,6 +245,7 @@ pub async fn run_loop(
     lighthouse_id: String,
     vantage_id: String,
     kind: VantageKind,
+    network: Option<String>,
     interval: Duration,
     public_endpoint: String,
     ca_pem: Option<String>,
@@ -232,14 +255,21 @@ pub async fn run_loop(
     let mut need_register = register_on_start;
     loop {
         if client.is_none() {
-            match CenterPullClient::new(&center_config, &lighthouse_id, &vantage_id, kind) {
+            match CenterPullClient::new(
+                &center_config,
+                &lighthouse_id,
+                &vantage_id,
+                kind,
+                network.as_deref(),
+            ) {
                 Ok(ready) => {
                     log::info!(
-                        "center pull client ready: endpoint={} lighthouse_id={} vantage_id={} kind={}",
+                        "center pull client ready: endpoint={} lighthouse_id={} vantage_id={} kind={} network={}",
                         center_config.endpoint.trim(),
                         lighthouse_id,
                         vantage_id,
-                        kind.as_str()
+                        kind.as_str(),
+                        network.as_deref().unwrap_or("-")
                     );
                     client = Some(ready);
                 }
@@ -258,10 +288,11 @@ pub async fn run_loop(
             {
                 Ok(()) => {
                     log::info!(
-                        "lighthouse node registered: lighthouse_id={} vantage_id={} endpoint={}",
+                        "lighthouse node registered: lighthouse_id={} vantage_id={} endpoint={} network={}",
                         ready.lighthouse_id(),
                         ready.vantage_id(),
-                        public_endpoint
+                        public_endpoint,
+                        ready.network().unwrap_or("-")
                     );
                     need_register = false;
                 }
@@ -387,7 +418,8 @@ mod tests {
             "internal-gw-001",
             "internal-gw-001",
             VantageKind::Internal,
-        );
+        )
+        .with_network(Some("10.168.0.0/24"));
         client
             .register_node(
                 "https://internal.example:19500",
@@ -406,12 +438,33 @@ mod tests {
         assert_eq!(value["vantage_id"], "internal-gw-001");
         assert_eq!(value["kind"], "internal");
         assert_eq!(value["endpoint"], "https://internal.example:19500");
+        assert_eq!(value["network"], "10.168.0.0/24");
         assert!(
             value["ca_pem"]
                 .as_str()
                 .unwrap()
                 .contains("BEGIN CERTIFICATE")
         );
+    }
+
+    #[tokio::test]
+    async fn register_node_omits_network_when_unset() {
+        let (endpoint, rx) = one_shot_http("200 OK", "{}".to_string()).await;
+        let client = CenterPullClient::from_http(
+            reqwest::Client::new(),
+            endpoint,
+            "internal-gw-001",
+            "internal-gw-001",
+            VantageKind::Internal,
+        );
+        client
+            .register_node("https://internal.example:19500", None)
+            .await
+            .expect("register");
+        let request = rx.await.expect("captured");
+        let body = request.split("\r\n\r\n").nth(1).expect("body");
+        let value: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert!(value.get("network").is_none(), "{value}");
     }
 
     #[tokio::test]

@@ -58,11 +58,12 @@ async fn main() -> anyhow::Result<()> {
         let interval = Duration::from_secs(center.poll_interval_seconds);
         let register_on_start = center.register_on_start;
         log::info!(
-            "center pull enabled: endpoint={} lighthouse_id={} vantage_id={} kind={} interval={}s register_on_start={}",
+            "center pull enabled: endpoint={} lighthouse_id={} vantage_id={} kind={} network={} interval={}s register_on_start={}",
             center.endpoint.trim(),
             config.vantage.lighthouse_id(),
             config.vantage.id,
             config.vantage.kind.as_str(),
+            config.vantage.network().unwrap_or("-"),
             center.poll_interval_seconds,
             register_on_start
         );
@@ -72,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
             config.vantage.lighthouse_id().trim().to_string(),
             config.vantage.id.clone(),
             config.vantage.kind,
+            config.vantage.network().map(str::to_string),
             interval,
             public_endpoint,
             ca_pem,

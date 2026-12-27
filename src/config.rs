@@ -70,6 +70,12 @@ pub struct VantageConfig {
     /// 灯塔节点 id（向中心拉许可时用）；缺省 = `id`。
     #[serde(default)]
     pub lighthouse_id: Option<String>,
+    /// 灯塔侧所在网段（如 `10.168.0.0/24`）；可选，用于报告里明确「与哪个网络之间」的方向结论。
+    ///
+    /// 不能由容器内网卡自动猜（容器看到的往往是 docker bridge）；由栈宿主侧
+    /// localize 脚本按默认路由网卡生成初值，现场可用 `LIGHT_NETWORK_CIDR` 覆盖。
+    #[serde(default)]
+    pub network: Option<String>,
 }
 
 impl VantageConfig {
@@ -79,6 +85,13 @@ impl VantageConfig {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or(&self.id)
+    }
+
+    pub fn network(&self) -> Option<&str> {
+        self.network
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 }
 
@@ -345,6 +358,13 @@ impl Config {
         if let Some(lighthouse_id) = self.vantage.lighthouse_id.as_deref() {
             validate_identifier("vantage.lighthouse_id", lighthouse_id.trim())?;
         }
+        if let Some(network) = self.vantage.network.as_deref() {
+            let trimmed = network.trim();
+            if trimmed.is_empty() {
+                bail!("vantage.network must not be blank when set");
+            }
+            validate_cidr("vantage.network", trimmed)?;
+        }
         if self.probe.connect_timeout_ms == 0 {
             bail!("probe.connect_timeout_ms must be > 0");
         }
@@ -367,6 +387,32 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_cidr(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.len() > 128 {
+        bail!("{label} is too long (max 128 bytes)");
+    }
+    if value.chars().any(char::is_whitespace) {
+        bail!("{label} must not contain whitespace");
+    }
+    let Some((addr, prefix)) = value.split_once('/') else {
+        bail!("{label} must be a CIDR like 10.0.0.0/24");
+    };
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+        bail!("{label} has invalid address {addr:?}");
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        bail!("{label} has invalid prefix {prefix:?}");
+    };
+    let max = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    if prefix > max {
+        bail!("{label} prefix must be 0..={max}, got {prefix}");
+    }
+    Ok(())
 }
 
 fn validate_identifier(label: &str, value: &str) -> anyhow::Result<()> {
@@ -674,6 +720,35 @@ client_key_path = "/etc/wist-light/center-client.key.pem"
     fn rejects_unknown_fields() {
         let text = format!("{EXAMPLE}\nunknown = 1\n");
         assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn parses_optional_vantage_network_cidr_and_rejects_invalid() {
+        assert!(
+            Config::parse(EXAMPLE)
+                .expect("parse")
+                .vantage
+                .network()
+                .is_none()
+        );
+        let with_network = EXAMPLE.replace(
+            "id = \"vantage-dev-1\"",
+            "id = \"vantage-dev-1\"\nnetwork = \" 10.168.0.0/24 \"",
+        );
+        let config = Config::parse(&with_network).expect("parse network");
+        assert_eq!(config.vantage.network(), Some("10.168.0.0/24"));
+        let v6 = EXAMPLE.replace(
+            "id = \"vantage-dev-1\"",
+            "id = \"vantage-dev-1\"\nnetwork = \"2001:db8::/32\"",
+        );
+        assert!(Config::parse(&v6).is_ok());
+        for bad in ["   ", "not-a-cidr", "10.0.0.0/33", "10.0.0.0", "10.0.0.0/"] {
+            let text = EXAMPLE.replace(
+                "id = \"vantage-dev-1\"",
+                &format!("id = \"vantage-dev-1\"\nnetwork = \"{bad}\""),
+            );
+            assert!(Config::parse(&text).is_err(), "must reject network={bad:?}");
+        }
     }
 
     #[test]
