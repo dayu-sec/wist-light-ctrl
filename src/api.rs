@@ -64,7 +64,7 @@ pub fn health_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// 认领请求体上限：发现端口列表最多处理 100 个（约 1KB JSON），其余字段是定长 id/token；
+/// 认领请求体上限：发现端口列表最多处理 256 个（约 1.6KB JSON），其余字段是定长 id/token；
 /// 8KB 给足余量，同时挡住把超大数组塞进请求体的内存 / 解析放大。
 const CLAIM_MAX_BODY_BYTES: usize = 8 * 1024;
 

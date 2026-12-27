@@ -82,7 +82,7 @@ pub struct ClaimRequest {
     pub token: String,
     /// 本次暴露面调查发现的监听端口（已经过 agentd 侧筛选：TCP IPv4 非 loopback）。
     ///
-    /// 灯塔只探测这些发现到的端口（去重、跳过 0，输入上限 100，再按许可 `max_targets` 截断）；
+    /// 灯塔只探测这些发现到的端口（去重、跳过 0，输入上限 256，再按许可 `max_targets` 截断）；
     /// 不带任何端口则拒绝认领。许可预置 `targets` 已不再支持。
     #[serde(default)]
     pub ports: Vec<u16>,

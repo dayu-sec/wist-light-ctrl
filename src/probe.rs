@@ -39,23 +39,31 @@ pub async fn probe_targets(
     pairs.into_iter().map(|(_, result)| result).collect()
 }
 
+/// 观测源地址归一到 IPv4：双栈监听下 `peer.ip()` 可能是 `::ffff:a.b.c.d`。
+fn normalize_observed_ip(observed_ip: IpAddr) -> IpAddr {
+    match observed_ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
 async fn probe_one(observed_ip: IpAddr, target: ProbeTarget, timeout: Duration) -> TargetResult {
     let port = target.port;
-    let ip = match observed_ip {
-        IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => {
-                return TargetResult {
-                    proto: target.proto,
-                    family: target.family,
-                    port,
-                    outcome: TargetOutcome::Unknown,
-                    latency_ms: 0,
-                    detail: Some("observed source address is not IPv4".into()),
-                };
-            }
-        },
+    let ip = match normalize_observed_ip(observed_ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(_) => {
+            return TargetResult {
+                proto: target.proto,
+                family: target.family,
+                port,
+                outcome: TargetOutcome::Unknown,
+                latency_ms: 0,
+                detail: Some("observed source address is not IPv4".into()),
+            };
+        }
     };
 
     let addr = SocketAddr::new(ip, port);
@@ -133,18 +141,15 @@ pub async fn verify_binding(
     nonce: &str,
     timeout: Duration,
 ) -> BindingResult {
-    let ip = match observed_ip {
+    let ip = match normalize_observed_ip(observed_ip) {
         IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                return BindingResult {
-                    port,
-                    outcome: BindingOutcome::Unsupported,
-                    detail: Some("observed source address is not IPv4".into()),
-                };
-            }
-        },
+        IpAddr::V6(_) => {
+            return BindingResult {
+                port,
+                outcome: BindingOutcome::Unsupported,
+                detail: Some("observed source address is not IPv4".into()),
+            };
+        }
     };
     let challenge = format!("wist-binding:{probe_id}:{}", Utc::now().timestamp());
     let exchange = async {
@@ -251,7 +256,7 @@ pub fn build_result(
         vantage_id: vantage_id.to_string(),
         vantage_kind,
         mode,
-        observed_source_ip: observed_ip.to_string(),
+        observed_source_ip: normalize_observed_ip(observed_ip).to_string(),
         targets,
         binding: None,
         started_at,
@@ -264,6 +269,32 @@ mod tests {
     use super::*;
     use crate::model::{Family, Protocol};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn ipv4_mapped_observed_ip_is_normalized() {
+        let mapped: IpAddr = "::ffff:203.0.113.10".parse().expect("mapped ip");
+        let normalized: IpAddr = "203.0.113.10".parse().expect("ipv4");
+        assert_eq!(normalize_observed_ip(mapped), normalized);
+        assert_eq!(normalize_observed_ip(normalized), normalized);
+        let v6: IpAddr = "2001:db8::1".parse().expect("v6");
+        assert_eq!(normalize_observed_ip(v6), v6);
+
+        let now = Utc::now();
+        let result = build_result(
+            "prb_1",
+            "tenant-a",
+            "env-dev",
+            "agent-1",
+            "vantage-1",
+            VantageKind::Internal,
+            ProbeMode::ExistingListener,
+            mapped,
+            Vec::new(),
+            now,
+            now,
+        );
+        assert_eq!(result.observed_source_ip, "203.0.113.10");
+    }
 
     #[tokio::test]
     async fn reachable_and_refused_are_distinguished() {

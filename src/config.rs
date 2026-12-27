@@ -155,7 +155,7 @@ fn default_max_task_ttl_secs() -> u64 {
     900
 }
 fn default_max_targets_per_task() -> usize {
-    16
+    256
 }
 
 impl Default for ProbeConfig {
@@ -565,6 +565,7 @@ client_key_path = "/etc/wist-light/center-client.key.pem"
         assert_eq!(config.vantage.kind, VantageKind::Internet);
         assert_eq!(config.vantage.lighthouse_id(), "vantage-dev-1");
         assert_eq!(config.probe, ProbeConfig::default());
+        assert_eq!(config.probe.max_targets_per_task, 256);
         assert_eq!(config.limits, LimitsConfig::default());
         assert_eq!(config.storage, StorageConfig::default());
         assert!(config.identity.is_none());

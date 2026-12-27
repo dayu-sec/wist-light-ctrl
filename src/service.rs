@@ -128,9 +128,9 @@ fn decrement(map: &mut HashMap<String, u32>, key: &str) {
     }
 }
 
-/// agentd 认领时提交的发现端口列表的输入上限：超过时只取前 100 个（并记日志），
+/// agentd 认领时提交的发现端口列表的输入上限：超过时只取前 256 个（并记日志），
 /// 防止已认证但异常/恶意的 agent 用超大列表拖垮去重逻辑。
-const MAX_DISCOVERED_PORTS_INPUT: usize = 100;
+const MAX_DISCOVERED_PORTS_INPUT: usize = 256;
 
 /// 认领时的有效探测目标：只来自 agentd 本次暴露面调查发现的监听端口。
 ///
@@ -1333,12 +1333,18 @@ kind = "internal"
 
     #[test]
     fn claim_targets_bounds_input_and_dedupes() {
-        // 超过输入上限 100：只取前 100 个端口。
-        let ports: Vec<u16> = (0u16..150).map(|i| 1000 + i).collect();
-        let targets = claim_targets(&ports, 200).unwrap();
-        assert_eq!(targets.len(), 100);
+        // 256 个端口在输入上限内，不被截断。
+        let ports: Vec<u16> = (0u16..256).map(|i| 2000 + i).collect();
+        let targets = claim_targets(&ports, 256).unwrap();
+        assert_eq!(targets.len(), 256);
+        assert_eq!(targets[255].port, 2255);
+
+        // 超过输入上限 256：只取前 256 个端口。
+        let ports: Vec<u16> = (0u16..300).map(|i| 1000 + i).collect();
+        let targets = claim_targets(&ports, 300).unwrap();
+        assert_eq!(targets.len(), 256);
         assert_eq!(targets[0].port, 1000);
-        assert_eq!(targets[99].port, 1099);
+        assert_eq!(targets[255].port, 1255);
 
         // 跳过 0 并去重。
         let targets = claim_targets(&[0, 443, 443, 80], 10).unwrap();
