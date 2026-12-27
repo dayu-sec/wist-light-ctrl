@@ -15,6 +15,7 @@ use tokio_rustls::TlsAcceptor;
 use wist_light_ctrl::api::{AppState, health_router, router};
 use wist_light_ctrl::center_pull::run_loop;
 use wist_light_ctrl::config::Config;
+use wist_light_ctrl::model::VantageKind;
 use wist_light_ctrl::service::Service;
 use wist_light_ctrl::store::{MemoryStore, TaskStore};
 
@@ -28,6 +29,11 @@ async fn main() -> anyhow::Result<()> {
 
     let store = build_store(&config).await?;
     log::info!("task store: {}", store.kind());
+    if matches!(config.vantage.kind, VantageKind::Internet) && config.vantage.network.is_some() {
+        log::warn!(
+            "[vantage].network is ignored for kind=internet (internet lighthouse has no private vantage network)"
+        );
+    }
     let service = Arc::new(Service::new(&config, store));
     let state = AppState::new(
         service.clone(),

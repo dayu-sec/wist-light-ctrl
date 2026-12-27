@@ -133,12 +133,16 @@ impl CenterPullClient {
         }
     }
 
-    /// 设置灯塔侧网段（空白/None = 不上报）。
+    /// 设置灯塔侧网段（仅 internal 生效；空白/None = 不上报）。
     pub fn with_network(mut self, network: Option<&str>) -> Self {
-        self.network = network
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        self.network = if matches!(self.kind, VantageKind::Internet) {
+            None
+        } else {
+            network
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
         self
     }
 
@@ -444,6 +448,32 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("BEGIN CERTIFICATE")
+        );
+    }
+
+    #[tokio::test]
+    async fn register_node_omits_network_for_internet_kind() {
+        let (endpoint, rx) = one_shot_http("200 OK", "{}".to_string()).await;
+        let client = CenterPullClient::from_http(
+            reqwest::Client::new(),
+            endpoint,
+            "internet",
+            "internet",
+            VantageKind::Internet,
+        )
+        .with_network(Some("10.168.0.0/24"));
+        assert!(client.network().is_none());
+        client
+            .register_node("https://light.example:19500", None)
+            .await
+            .expect("register");
+        let request = rx.await.expect("captured");
+        let body = request.split("\r\n\r\n").nth(1).expect("body");
+        let value: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert_eq!(value["kind"], "internet");
+        assert!(
+            value.get("network").is_none(),
+            "internet lighthouse must not report vantage network: {value}"
         );
     }
 

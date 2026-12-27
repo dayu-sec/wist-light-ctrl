@@ -18,6 +18,8 @@ admin_token = "${SEC_ADMIN_TOKEN}"
 id = "vantage-dev-1"
 # 灯塔 vantage 类型：internet（共享互联网灯塔）/ internal（gateway-stack 办公灯塔）。
 kind = "internet"
+# 灯塔侧网段（可选，仅 kind = "internal" 生效；internet 灯塔忽略）。
+# network = "10.168.0.0/24"
 # 向中心拉许可时用的灯塔节点 id；缺省 = id。
 # lighthouse_id = "vantage-dev-1"
 

@@ -70,10 +70,12 @@ pub struct VantageConfig {
     /// 灯塔节点 id（向中心拉许可时用）；缺省 = `id`。
     #[serde(default)]
     pub lighthouse_id: Option<String>,
-    /// 灯塔侧所在网段（如 `10.168.0.0/24`）；可选，用于报告里明确「与哪个网络之间」的方向结论。
+    /// 灯塔侧所在网段（如 `10.168.0.0/24`）；可选，仅 `kind = "internal"` 生效。
     ///
+    /// 互联网灯塔（`kind = "internet"`）的「侧」就是公网，宿主默认路由网卡通常是云 VPC
+    /// 私网，不能代表灯塔侧网络，因此 `network()` 对 `internet` 一律返回 `None`。
     /// 不能由容器内网卡自动猜（容器看到的往往是 docker bridge）；由栈宿主侧
-    /// localize 脚本按默认路由网卡生成初值，现场可用 `LIGHT_NETWORK_CIDR` 覆盖。
+    /// localize 脚本生成初值，现场可用 `LIGHT_NETWORK_CIDR` 覆盖。
     #[serde(default)]
     pub network: Option<String>,
 }
@@ -87,7 +89,11 @@ impl VantageConfig {
             .unwrap_or(&self.id)
     }
 
+    /// 生效的灯塔侧网段：仅 `kind = "internal"` 有效，`internet` 恒为 `None`。
     pub fn network(&self) -> Option<&str> {
+        if matches!(self.kind, VantageKind::Internet) {
+            return None;
+        }
         self.network
             .as_deref()
             .map(str::trim)
@@ -731,21 +737,31 @@ client_key_path = "/etc/wist-light/center-client.key.pem"
                 .network()
                 .is_none()
         );
-        let with_network = EXAMPLE.replace(
+        // internet 灯塔忽略 network（配置可保留但不上报），避免把云 VPC 私网当灯塔侧网络。
+        let internet_with_network = EXAMPLE.replace(
             "id = \"vantage-dev-1\"",
             "id = \"vantage-dev-1\"\nnetwork = \" 10.168.0.0/24 \"",
         );
-        let config = Config::parse(&with_network).expect("parse network");
-        assert_eq!(config.vantage.network(), Some("10.168.0.0/24"));
-        let v6 = EXAMPLE.replace(
-            "id = \"vantage-dev-1\"",
-            "id = \"vantage-dev-1\"\nnetwork = \"2001:db8::/32\"",
+        assert_eq!(
+            Config::parse(&internet_with_network)
+                .expect("parse internet network")
+                .vantage
+                .network(),
+            None
         );
+
+        let internal = EXAMPLE.replace(
+            "id = \"vantage-dev-1\"",
+            "id = \"vantage-dev-1\"\nkind = \"internal\"\nnetwork = \" 10.168.0.0/24 \"",
+        );
+        let config = Config::parse(&internal).expect("parse internal network");
+        assert_eq!(config.vantage.network(), Some("10.168.0.0/24"));
+        let v6 = internal.replace("10.168.0.0/24", "2001:db8::/32");
         assert!(Config::parse(&v6).is_ok());
         for bad in ["   ", "not-a-cidr", "10.0.0.0/33", "10.0.0.0", "10.0.0.0/"] {
             let text = EXAMPLE.replace(
                 "id = \"vantage-dev-1\"",
-                &format!("id = \"vantage-dev-1\"\nnetwork = \"{bad}\""),
+                &format!("id = \"vantage-dev-1\"\nkind = \"internal\"\nnetwork = \"{bad}\""),
             );
             assert!(Config::parse(&text).is_err(), "must reject network={bad:?}");
         }
