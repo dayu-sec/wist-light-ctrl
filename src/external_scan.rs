@@ -3,16 +3,18 @@
 //! 行为约束（`exposure-reachability-lighthouse.md` §18.4 / P2 计划）：
 //! - 目标地址只来自中心下发的许可（`external_addresses`），本模块不接受外部指定目标；
 //! - 地址登记表按 `tenant + ip` 去重合并（`sharing` 取更保守的 `shared`），`last_seen` 落在 TTL 内；
+//! - 地址来源：中心周期同步（`GET /api/v1/gateway/lighthouse/external-addresses`）与任务许可；
 //! - 扫描缓存 key = `tenant + ip`，TTL 读任务策略 `scan_ttl_seconds`（默认 3600s）；
-//! - claim 时决定端口来源（每个地址单一来源）：
+//! - **claim 不执行冷扫描**，只读缓存；决定端口来源（每个地址单一来源）：
 //!   1. `port_scan_enabled=false`：用 `port_hints`（`atlas_hint`，省略 `scan`；空 hints 不进 `external_targets`）；
 //!   2. 未过期缓存 → `scan_cache`（`scan.state = cache_hit`）；
-//!   3. 否则同步有界扫描 → `scan_fresh`（`scanned` / `partial` / `failed`）。
+//!   3. 缓存缺失/过期 → `scan_fresh` + `scan.state = pending`（`results=[]`，后台扫描完成后下次命中）。
 //! - 扫描只做 TCP connect 握手即断；候选端口集有界，截断显式标 `truncated=true` 且状态记 `partial`；
 //! - 不写「未暴露」：失败 `state=failed`、无开放端口 `open_ports_count=0` -> `scanned`。
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,8 +25,9 @@ use tokio::task::JoinSet;
 
 use crate::config::ExternalScanConfig;
 use crate::model::{
-    AddressSharing, ExternalAddress, ExternalAddressKind, ExternalPortSource, ExternalScanState,
-    ExternalTarget, ExternalTargetPolicy, ExternalTargetScan, PortMapping,
+    AddressSharing, ExternalAddress, ExternalAddressKind, ExternalAddressesSyncTenant,
+    ExternalPortSource, ExternalScanState, ExternalTarget, ExternalTargetPolicy,
+    ExternalTargetScan, PortMapping,
 };
 
 /// 默认有界常见端口集（`profile = "common"`）。
@@ -94,6 +97,7 @@ struct RegistryEntry {
     expires_at: DateTime<Utc>,
     ttl_seconds: u64,
     max_ports_per_address: usize,
+    scan_enabled: bool,
 }
 
 #[derive(Default)]
@@ -106,6 +110,8 @@ struct ScanState {
 pub struct ExternalScanManager {
     config: ExternalScanConfig,
     state: Mutex<ScanState>,
+    /// 同一时间只允许一个后台扫描，避免周期 tick / 任务触发叠加打满并发。
+    scanning: AtomicBool,
 }
 
 /// 一个外部地址的探测计划：wire 侧 `ExternalTarget` + 本次待探测端口列表。
@@ -123,6 +129,7 @@ pub struct ExternalScanConfigSummary {
     pub connect_timeout_ms: u64,
     pub max_ports_per_address: usize,
     pub interval_seconds: u64,
+    pub sync_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +166,7 @@ impl ExternalScanManager {
         Self {
             config,
             state: Mutex::new(ScanState::default()),
+            scanning: AtomicBool::new(false),
         }
     }
 
@@ -177,55 +185,65 @@ impl ExternalScanManager {
         let ttl_seconds = policy.scan_ttl_seconds.max(1);
         let expires_at = now + ChronoDuration::seconds(ttl_seconds as i64);
         let max_ports_per_address = policy.max_ports_per_address.max(1);
+        let scan_enabled = policy.port_scan_enabled;
         let mut state = self.state.lock().expect("lock external scan");
         for address in addresses {
             let Some(ip) = canonical_ipv4_key(&address.ip) else {
                 continue;
             };
             let key = (tenant_id.to_string(), ip.clone());
-            match state.registry.get_mut(&key) {
-                Some(entry) => {
-                    let merged = &mut entry.address;
-                    merged.sharing = merged.sharing.conservative(address.sharing);
-                    if matches!(merged.kind, ExternalAddressKind::Unknown)
-                        && !matches!(address.kind, ExternalAddressKind::Unknown)
-                    {
-                        merged.kind = address.kind;
-                    }
-                    if merged.provider.is_none() {
-                        merged.provider = address.provider.clone();
-                    }
-                    if merged.external_ref.is_none() {
-                        merged.external_ref = address.external_ref.clone();
-                    }
-                    merge_port_hints(&mut merged.port_hints, &address.port_hints);
-                    merge_port_mappings(&mut merged.port_mappings, &address.port_mappings);
-                    entry.last_seen = now;
-                    entry.expires_at = expires_at;
-                    entry.ttl_seconds = ttl_seconds;
-                    entry.max_ports_per_address = max_ports_per_address;
-                }
-                None => {
-                    let mut stored = address.clone();
-                    stored.ip = ip;
-                    stored.port_hints.sort_unstable();
-                    stored.port_hints.dedup();
-                    stored.port_mappings.sort_by(port_mapping_order);
-                    stored.port_mappings.dedup();
-                    state.registry.insert(
-                        key,
-                        RegistryEntry {
-                            tenant_id: tenant_id.to_string(),
-                            address: stored,
-                            last_seen: now,
-                            expires_at,
-                            ttl_seconds,
-                            max_ports_per_address,
-                        },
-                    );
-                }
+            merge_registry_entry(
+                &mut state.registry,
+                key,
+                tenant_id,
+                address,
+                now,
+                expires_at,
+                ttl_seconds,
+                max_ports_per_address,
+                scan_enabled,
+            );
+        }
+    }
+
+    /// 用中心周期同步的完整清单替换注册表（全量替换语义：清单中消失的 IP 停止扫描并清缓存）。
+    ///
+    /// 成功同步后的地址集合是权威集合；仍存在的地址保留既有缓存，由下一次扫描按 TTL 刷新。
+    pub fn replace_registry(&self, tenants: &[ExternalAddressesSyncTenant], now: DateTime<Utc>) {
+        let mut new_registry: BTreeMap<(String, String), RegistryEntry> = BTreeMap::new();
+        for tenant in tenants {
+            let tenant_id = tenant.tenant_id.trim();
+            if tenant_id.is_empty() {
+                continue;
+            }
+            let ttl_seconds = tenant.policy.scan_ttl_seconds.max(1);
+            let expires_at = now + ChronoDuration::seconds(ttl_seconds as i64);
+            let max_ports_per_address = tenant.policy.max_ports_per_address.max(1);
+            let max_addresses = tenant.policy.max_addresses.max(1);
+            let scan_enabled = tenant.policy.port_scan_enabled;
+            for address in tenant.addresses.iter().take(max_addresses) {
+                let Some(ip) = canonical_ipv4_key(&address.ip) else {
+                    continue;
+                };
+                let key = (tenant_id.to_string(), ip);
+                merge_registry_entry(
+                    &mut new_registry,
+                    key,
+                    tenant_id,
+                    address,
+                    now,
+                    expires_at,
+                    ttl_seconds,
+                    max_ports_per_address,
+                    scan_enabled,
+                );
             }
         }
+        let mut state = self.state.lock().expect("lock external scan");
+        state
+            .cache
+            .retain(|key, entry| entry.expires_at > now && new_registry.contains_key(key));
+        state.registry = new_registry;
     }
 
     /// 清理过期登记项与缓存（过期地址不再扫描）。
@@ -237,6 +255,9 @@ impl ExternalScanManager {
 
     /// 后台周期扫描：对注册表中仍处于授权窗口且缓存缺失/过期的地址做一次有界扫描。
     pub async fn scan_tick(&self, now: DateTime<Utc>) -> usize {
+        if self.scanning.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
         self.purge_expired(now);
         let due: Vec<((String, String), Ipv4Addr, usize, u64)> = {
             let state = self.state.lock().expect("lock external scan");
@@ -244,6 +265,9 @@ impl ExternalScanManager {
                 .registry
                 .iter()
                 .filter_map(|(key, entry)| {
+                    if !entry.scan_enabled {
+                        return None;
+                    }
                     let fresh = state
                         .cache
                         .get(key)
@@ -290,6 +314,7 @@ impl ExternalScanManager {
             state.cache.insert(key, entry);
             scanned += 1;
         }
+        self.scanning.store(false, Ordering::SeqCst);
         scanned
     }
 
@@ -310,6 +335,8 @@ impl ExternalScanManager {
 
     /// claim 时按策略生成外部目标与对应待探测端口（`targets[]` + 每地址候选开放端口）。
     ///
+    /// **只读缓存，不做同步冷扫描**：缓存缺失/过期时返回 `scan.state = pending` + 空端口，
+    /// `claim` 立即返回；后台扫描完成后再由后续调查命中 `scan_cache`。
     /// 每个地址单一 `port_source`；预算截断（`max_ports_per_address` / `max_external_targets`）
     /// 同时作用于返回的端口列表与 `scan.open_ports_count` / `scan.truncated`。
     pub async fn external_target_plans_for_task(
@@ -355,18 +382,11 @@ impl ExternalScanManager {
             return targets;
         }
 
-        struct Slot {
-            address: ExternalAddress,
-            ip: String,
-            cached: Option<ScanCacheEntry>,
-        }
-        let mut slots: Vec<Slot> = Vec::new();
-        let mut pending: Vec<(usize, Ipv4Addr)> = Vec::new();
         for address in addresses.iter().take(max_addresses) {
             let Some(ip) = canonical_ipv4_key(&address.ip) else {
                 continue;
             };
-            let key = (tenant_id.to_string(), ip.clone());
+            let key = (tenant_id.to_string(), ip);
             let cached = {
                 let state = self.state.lock().expect("lock external scan");
                 state
@@ -375,93 +395,27 @@ impl ExternalScanManager {
                     .filter(|entry| entry.expires_at > now)
                     .cloned()
             };
-            if cached.is_none()
-                && let Ok(parsed) = ip.parse::<Ipv4Addr>()
-            {
-                pending.push((slots.len(), parsed));
-            }
-            slots.push(Slot {
-                address: address.clone(),
-                ip,
-                cached,
-            });
-        }
-
-        // 未命中缓存的地址并行扫描：所有地址共享同一个 `concurrency` 信号量，
-        // 避免多地址时串行累加超时拖过 agentd 超时，也避免并行时突破并发上限。
-        let scan_limit = max_ports.min(self.config.max_ports_per_address.max(1));
-        let timeout = Duration::from_millis(self.config.connect_timeout_ms.max(1));
-        let semaphore = Arc::new(Semaphore::new(self.config.concurrency.max(1)));
-        let mut fresh: BTreeMap<usize, ScanCacheEntry> = BTreeMap::new();
-        if !pending.is_empty() {
-            let mut set = JoinSet::new();
-            for (index, ip) in pending {
-                let (ports, truncated, total) = candidate_ports(&self.config, scan_limit);
-                let semaphore = semaphore.clone();
-                set.spawn(async move {
-                    let result = if ports.is_empty() {
-                        PortScanResult::failed("no candidate ports configured")
-                    } else {
-                        scan_ipv4_ports_shared(ip, &ports, timeout, semaphore, truncated, total)
-                            .await
+            let (port_source, entry, state_out) = match cached {
+                Some(entry) => {
+                    // 成功扫描的缓存结果标 cache_hit；失败/不完整保留真实状态，避免弱化证据。
+                    let state_out = match entry.state {
+                        ExternalScanState::Scanned => ExternalScanState::CacheHit,
+                        other => other,
                     };
-                    (index, result)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok((index, result)) => {
-                        fresh.insert(
-                            index,
-                            ScanCacheEntry {
-                                state: result.state,
-                                scanned_at: now,
-                                expires_at: now + ChronoDuration::seconds(ttl_seconds as i64),
-                                open_ports: result.open_ports,
-                                truncated: result.truncated,
-                                detail: result.detail,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        log::warn!("external scan join failed: {err}");
-                    }
+                    (ExternalPortSource::ScanCache, entry, state_out)
                 }
-            }
-        }
-        {
-            let mut state = self.state.lock().expect("lock external scan");
-            for (index, entry) in &fresh {
-                if let Some(slot) = slots.get(*index) {
-                    state
-                        .cache
-                        .insert((tenant_id.to_string(), slot.ip.clone()), entry.clone());
-                }
-            }
-        }
-
-        for (index, slot) in slots.iter().enumerate() {
-            let (port_source, entry, state_out) = match slot.cached.as_ref() {
-                Some(entry) => (
-                    ExternalPortSource::ScanCache,
-                    entry.clone(),
-                    ExternalScanState::CacheHit,
+                None => (
+                    ExternalPortSource::ScanFresh,
+                    ScanCacheEntry {
+                        state: ExternalScanState::Pending,
+                        scanned_at: now,
+                        expires_at: now + ChronoDuration::seconds(ttl_seconds as i64),
+                        open_ports: Vec::new(),
+                        truncated: false,
+                        detail: "scan pending".to_string(),
+                    },
+                    ExternalScanState::Pending,
                 ),
-                None => {
-                    let entry = fresh
-                        .get(&index)
-                        .cloned()
-                        .unwrap_or_else(|| ScanCacheEntry {
-                            state: ExternalScanState::Failed,
-                            scanned_at: now,
-                            expires_at: now + ChronoDuration::seconds(ttl_seconds as i64),
-                            open_ports: Vec::new(),
-                            truncated: false,
-                            detail: "scan task failed".to_string(),
-                        });
-                    let state_out = entry.state;
-                    (ExternalPortSource::ScanFresh, entry, state_out)
-                }
             };
             let open_count = entry.open_ports.len().min(budget);
             let budget_truncated = open_count < entry.open_ports.len();
@@ -479,7 +433,7 @@ impl ExternalScanManager {
                 detail: entry.detail,
             };
             targets.push(ExternalTargetPlan {
-                target: build_target(&slot.address, port_source, Some(scan)),
+                target: build_target(address, port_source, Some(scan)),
                 ports: open_ports,
             });
         }
@@ -499,6 +453,7 @@ impl ExternalScanManager {
                 connect_timeout_ms: self.config.connect_timeout_ms,
                 max_ports_per_address: self.config.max_ports_per_address,
                 interval_seconds: self.config.interval_seconds,
+                sync_interval_seconds: self.config.sync_interval_seconds,
             },
             registry: state
                 .registry
@@ -526,6 +481,64 @@ impl ExternalScanManager {
                     detail: entry.detail.clone(),
                 })
                 .collect(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_registry_entry(
+    registry: &mut BTreeMap<(String, String), RegistryEntry>,
+    key: (String, String),
+    tenant_id: &str,
+    address: &ExternalAddress,
+    now: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    ttl_seconds: u64,
+    max_ports_per_address: usize,
+    scan_enabled: bool,
+) {
+    match registry.get_mut(&key) {
+        Some(entry) => {
+            let merged = &mut entry.address;
+            merged.sharing = merged.sharing.conservative(address.sharing);
+            if matches!(merged.kind, ExternalAddressKind::Unknown)
+                && !matches!(address.kind, ExternalAddressKind::Unknown)
+            {
+                merged.kind = address.kind;
+            }
+            if merged.provider.is_none() {
+                merged.provider = address.provider.clone();
+            }
+            if merged.external_ref.is_none() {
+                merged.external_ref = address.external_ref.clone();
+            }
+            merge_port_hints(&mut merged.port_hints, &address.port_hints);
+            merge_port_mappings(&mut merged.port_mappings, &address.port_mappings);
+            entry.last_seen = now;
+            entry.expires_at = expires_at;
+            entry.ttl_seconds = ttl_seconds;
+            entry.max_ports_per_address = max_ports_per_address;
+            entry.scan_enabled = scan_enabled;
+        }
+        None => {
+            let mut stored = address.clone();
+            stored.ip = key.1.clone();
+            stored.port_hints.sort_unstable();
+            stored.port_hints.dedup();
+            stored.port_mappings.sort_by(port_mapping_order);
+            stored.port_mappings.dedup();
+            registry.insert(
+                key,
+                RegistryEntry {
+                    tenant_id: tenant_id.to_string(),
+                    address: stored,
+                    last_seen: now,
+                    expires_at,
+                    ttl_seconds,
+                    max_ports_per_address,
+                    scan_enabled,
+                },
+            );
         }
     }
 }
@@ -788,7 +801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claim_scans_fresh_then_hits_cache_and_reports_open_ports() {
+    async fn claim_returns_pending_before_scan_and_hits_cache_after_background_scan() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -810,30 +823,39 @@ mod tests {
         let policy = ExternalTargetPolicy::default();
         let addresses = vec![address("127.0.0.1", AddressSharing::Dedicated, Vec::new())];
 
+        // claim 不再冷扫描：无缓存时快速返回 pending + 空端口。
         let first = manager
-            .external_targets_for_task("tenant-a", &addresses, &policy, now)
+            .external_target_plans_for_task("tenant-a", &addresses, &policy, now)
             .await;
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].port_source, ExternalPortSource::ScanFresh);
-        let scan = first[0].scan.as_ref().expect("scan");
-        assert_eq!(scan.state, ExternalScanState::Scanned);
-        assert_eq!(scan.open_ports_count, 1);
-        assert!(!scan.truncated);
+        assert_eq!(first[0].target.port_source, ExternalPortSource::ScanFresh);
+        let scan = first[0].target.scan.as_ref().expect("scan");
+        assert_eq!(scan.state, ExternalScanState::Pending);
+        assert_eq!(scan.open_ports_count, 0);
+        assert!(first[0].ports.is_empty());
 
+        // 后台扫描完成后命中缓存并给出开放端口。
+        manager.register_task("tenant-a", &addresses, &policy, now);
+        assert_eq!(manager.scan_tick(now).await, 1);
         let second = manager
-            .external_targets_for_task("tenant-a", &addresses, &policy, now)
+            .external_target_plans_for_task("tenant-a", &addresses, &policy, now)
             .await;
-        assert_eq!(second[0].port_source, ExternalPortSource::ScanCache);
-        let scan = second[0].scan.as_ref().expect("scan");
+        assert_eq!(second[0].ports, vec![open_port]);
+        assert_eq!(second[0].target.port_source, ExternalPortSource::ScanCache);
+        let scan = second[0].target.scan.as_ref().expect("scan");
         assert_eq!(scan.state, ExternalScanState::CacheHit);
         assert_eq!(scan.open_ports_count, 1);
 
-        // 缓存过期后重新扫描。
+        // 缓存过期后回到 pending（等待下一轮后台扫描）。
         let expired = now + ChronoDuration::seconds(3601);
         let third = manager
-            .external_targets_for_task("tenant-a", &addresses, &policy, expired)
+            .external_target_plans_for_task("tenant-a", &addresses, &policy, expired)
             .await;
-        assert_eq!(third[0].port_source, ExternalPortSource::ScanFresh);
+        assert_eq!(third[0].target.port_source, ExternalPortSource::ScanFresh);
+        assert_eq!(
+            third[0].target.scan.as_ref().expect("scan").state,
+            ExternalScanState::Pending
+        );
     }
 
     #[tokio::test]
@@ -860,17 +882,16 @@ mod tests {
         let mut cfg = config();
         cfg.ports = vec![port_a, port_b];
         let manager = ExternalScanManager::new(cfg);
+        let now = Utc::now();
         let policy = ExternalTargetPolicy {
             max_external_targets: 1,
             ..ExternalTargetPolicy::default()
         };
+        let addresses = [address("127.0.0.1", AddressSharing::Dedicated, Vec::new())];
+        manager.register_task("tenant-a", &addresses, &policy, now);
+        assert_eq!(manager.scan_tick(now).await, 1);
         let targets = manager
-            .external_targets_for_task(
-                "tenant-a",
-                &[address("127.0.0.1", AddressSharing::Dedicated, Vec::new())],
-                &policy,
-                Utc::now(),
-            )
+            .external_targets_for_task("tenant-a", &addresses, &policy, now)
             .await;
         let scan = targets[0].scan.as_ref().expect("scan");
         assert_eq!(scan.open_ports_count, 1, "预算只允许 1 个外部目标");
@@ -910,17 +931,16 @@ mod tests {
         let mut cfg = config();
         cfg.ports = vec![port_a, port_b, port_c];
         let manager = ExternalScanManager::new(cfg);
+        let now = Utc::now();
         let policy = ExternalTargetPolicy {
             max_ports_per_address: 2,
             ..ExternalTargetPolicy::default()
         };
+        let addresses = [address("127.0.0.1", AddressSharing::Dedicated, Vec::new())];
+        manager.register_task("tenant-a", &addresses, &policy, now);
+        assert_eq!(manager.scan_tick(now).await, 1);
         let targets = manager
-            .external_targets_for_task(
-                "tenant-a",
-                &[address("127.0.0.1", AddressSharing::Dedicated, Vec::new())],
-                &policy,
-                Utc::now(),
-            )
+            .external_targets_for_task("tenant-a", &addresses, &policy, now)
             .await;
         let scan = targets[0].scan.as_ref().expect("scan");
         assert_eq!(scan.state, ExternalScanState::Partial);
@@ -938,13 +958,13 @@ mod tests {
         let mut cfg = config();
         cfg.ports = vec![0];
         let manager = ExternalScanManager::new(cfg);
+        let now = Utc::now();
+        let policy = ExternalTargetPolicy::default();
+        let addresses = [address("127.0.0.1", AddressSharing::Dedicated, Vec::new())];
+        manager.register_task("tenant-a", &addresses, &policy, now);
+        assert_eq!(manager.scan_tick(now).await, 1);
         let targets = manager
-            .external_targets_for_task(
-                "tenant-a",
-                &[address("127.0.0.1", AddressSharing::Dedicated, Vec::new())],
-                &ExternalTargetPolicy::default(),
-                Utc::now(),
-            )
+            .external_targets_for_task("tenant-a", &addresses, &policy, now)
             .await;
         assert_eq!(targets.len(), 1);
         let scan = targets[0].scan.as_ref().expect("scan");
@@ -1003,6 +1023,8 @@ mod tests {
         let mut cfg = config();
         cfg.ports = vec![open_port];
         let manager = ExternalScanManager::new(cfg);
+        let now = Utc::now();
+        let policy = ExternalTargetPolicy::default();
         let mut addr = address("127.0.0.1", AddressSharing::Shared, Vec::new());
         addr.port_mappings = vec![PortMapping {
             proto: PortMappingProto::Tcp,
@@ -1010,18 +1032,16 @@ mod tests {
             internal_ip: "10.0.0.6".into(),
             internal_port: 9443,
         }];
+        let addresses = [addr];
+        manager.register_task("tenant-a", &addresses, &policy, now);
+        assert_eq!(manager.scan_tick(now).await, 1);
         let plans = manager
-            .external_target_plans_for_task(
-                "tenant-a",
-                &[addr],
-                &ExternalTargetPolicy::default(),
-                Utc::now(),
-            )
+            .external_target_plans_for_task("tenant-a", &addresses, &policy, now)
             .await;
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].ports, vec![open_port]);
         assert_eq!(plans[0].target.port_mappings[0].internal_port, 9443);
-        assert_eq!(plans[0].target.port_source, ExternalPortSource::ScanFresh);
+        assert_eq!(plans[0].target.port_source, ExternalPortSource::ScanCache);
     }
 
     #[test]

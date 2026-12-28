@@ -291,6 +291,9 @@ pub struct ExternalScanConfig {
     /// 后台周期扫描间隔（秒）。
     #[serde(default = "default_external_scan_interval_seconds")]
     pub interval_seconds: u64,
+    /// 向中心周期同步客户外部地址清单的间隔（秒）；缺省 60。
+    #[serde(default = "default_external_scan_sync_interval_seconds")]
+    pub sync_interval_seconds: u64,
 }
 
 fn default_external_scan_profile() -> String {
@@ -308,6 +311,9 @@ fn default_external_scan_max_ports_per_address() -> usize {
 fn default_external_scan_interval_seconds() -> u64 {
     300
 }
+fn default_external_scan_sync_interval_seconds() -> u64 {
+    60
+}
 
 impl Default for ExternalScanConfig {
     fn default() -> Self {
@@ -318,6 +324,7 @@ impl Default for ExternalScanConfig {
             connect_timeout_ms: default_external_scan_connect_timeout_ms(),
             max_ports_per_address: default_external_scan_max_ports_per_address(),
             interval_seconds: default_external_scan_interval_seconds(),
+            sync_interval_seconds: default_external_scan_sync_interval_seconds(),
         }
     }
 }
@@ -478,6 +485,9 @@ fn validate_external_scan(scan: &ExternalScanConfig) -> anyhow::Result<()> {
     }
     if scan.interval_seconds == 0 {
         bail!("external_scan.interval_seconds must be > 0");
+    }
+    if scan.sync_interval_seconds == 0 {
+        bail!("external_scan.sync_interval_seconds must be > 0");
     }
     Ok(())
 }
@@ -896,6 +906,7 @@ client_key_path = "/etc/wist-light/center-client.key.pem"
         assert_eq!(config.external_scan.connect_timeout_ms, 500);
         assert_eq!(config.external_scan.max_ports_per_address, 64);
         assert_eq!(config.external_scan.interval_seconds, 300);
+        assert_eq!(config.external_scan.sync_interval_seconds, 60);
 
         let explicit = format!(
             "{EXAMPLE}\n[external_scan]\nports = [443, 80]\nprofile = \"full\"\nconcurrency = 4\nconnect_timeout_ms = 100\nmax_ports_per_address = 8\ninterval_seconds = 30\n"
@@ -914,6 +925,7 @@ client_key_path = "/etc/wist-light/center-client.key.pem"
             "connect_timeout_ms = 0",
             "max_ports_per_address = 0",
             "interval_seconds = 0",
+            "sync_interval_seconds = 0",
             "ports = [0, 443]",
         ] {
             let text = format!("{EXAMPLE}\n[external_scan]\n{bad}\n");

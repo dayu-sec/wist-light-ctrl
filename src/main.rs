@@ -76,6 +76,8 @@ async fn main() -> anyhow::Result<()> {
             None => None,
         };
         let interval = Duration::from_secs(center.poll_interval_seconds);
+        let external_sync_interval =
+            Duration::from_secs(config.external_scan.sync_interval_seconds.max(1));
         let register_on_start = center.register_on_start;
         log::info!(
             "center pull enabled: endpoint={} lighthouse_id={} vantage_id={} kind={} network={} interval={}s register_on_start={}",
@@ -95,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
             config.vantage.kind,
             config.vantage.network().map(str::to_string),
             interval,
+            external_sync_interval,
             public_endpoint,
             ca_pem,
             register_on_start,

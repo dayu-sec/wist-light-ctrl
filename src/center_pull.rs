@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::config::CenterPullConfig;
-use crate::model::{PulledTask, VantageKind};
+use crate::model::{ExternalAddressesSyncResponse, PulledTask, VantageKind};
 use crate::service::{IngestOutcome, Service};
 
 /// 加载本节点的 mTLS 身份 PEM（证书 + 私钥）。
@@ -202,6 +202,32 @@ impl CenterPullClient {
         Ok(parsed.tasks)
     }
 
+    /// 拉取中心周期下发的客户外部地址清单（仅 internet 灯塔有内容）。
+    pub async fn pull_external_addresses(&self) -> anyhow::Result<ExternalAddressesSyncResponse> {
+        let url = format!(
+            "{}/api/v1/gateway/lighthouse/external-addresses",
+            self.endpoint
+        );
+        let response = self
+            .http
+            .get(&url)
+            .query(&[("lighthouse_id", self.lighthouse_id.as_str())])
+            .send()
+            .await
+            .context("pull lighthouse external addresses request")?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "pull lighthouse external addresses rejected ({status}): {}",
+                text.trim()
+            );
+        }
+        let parsed: ExternalAddressesSyncResponse =
+            serde_json::from_str(&text).context("decode lighthouse external addresses response")?;
+        Ok(parsed)
+    }
+
     pub fn lighthouse_id(&self) -> &str {
         &self.lighthouse_id
     }
@@ -238,7 +264,25 @@ pub async fn pull_once(
     Ok((inserted, skipped))
 }
 
-/// 周期拉取循环：等身份材料就绪后注册灯塔节点，然后按 `interval` 拉许可。
+/// 同步一次客户外部地址清单（测试与周期循环共用）。返回同步到的地址总数。
+pub async fn sync_external_addresses_once(
+    service: &Service,
+    client: &CenterPullClient,
+    now: DateTime<Utc>,
+) -> anyhow::Result<usize> {
+    let response = client.pull_external_addresses().await?;
+    let count: usize = response
+        .tenants
+        .iter()
+        .map(|tenant| tenant.addresses.len())
+        .sum();
+    service.apply_external_addresses_sync(&response.tenants, now);
+    service.kick_external_scan();
+    Ok(count)
+}
+
+/// 周期拉取循环：等身份材料就绪后注册灯塔节点，然后按 `interval` 拉许可，
+/// 并按 `external_sync_interval` 周期同步客户外部地址清单（用于后台预热扫描缓存）。
 ///
 /// 身份材料（gateway 节点证书）在 gateway-stack 里由 gwlinkd 接入时生成，
 /// 所以这里容忍暂时缺失：构造失败时告警并重试，不退出进程。
@@ -251,12 +295,14 @@ pub async fn run_loop(
     kind: VantageKind,
     network: Option<String>,
     interval: Duration,
+    external_sync_interval: Duration,
     public_endpoint: String,
     ca_pem: Option<String>,
     register_on_start: bool,
 ) {
     let mut client: Option<CenterPullClient> = None;
     let mut need_register = register_on_start;
+    let mut last_external_sync: Option<std::time::Instant> = None;
     loop {
         if client.is_none() {
             match CenterPullClient::new(
@@ -311,6 +357,18 @@ pub async fn run_loop(
             }
             Err(err) => log::warn!("pull lighthouse tasks failed: {err}"),
         }
+        if matches!(kind, VantageKind::Internet)
+            && last_external_sync.is_none_or(|last| last.elapsed() >= external_sync_interval)
+        {
+            match sync_external_addresses_once(&service, ready, Utc::now()).await {
+                Ok(count) => log::debug!(
+                    "event=ExternalAddressesSynced addresses={count} lighthouse_id={}",
+                    ready.lighthouse_id()
+                ),
+                Err(err) => log::warn!("sync lighthouse external addresses failed: {err}"),
+            }
+            last_external_sync = Some(std::time::Instant::now());
+        }
         tokio::time::sleep(interval).await;
     }
 }
@@ -320,6 +378,7 @@ mod tests {
     use super::*;
     use crate::config::{CenterPullConfig, Config};
     use crate::store::MemoryStore;
+    use chrono::Duration as ChronoDuration;
     use std::net::IpAddr;
     use std::net::Ipv4Addr;
 
@@ -649,5 +708,75 @@ kind = "internet"
         assert_eq!(result.vantage_id, "internet");
         assert_eq!(result.vantage_kind, VantageKind::Internet);
         assert_eq!(result.tenant_id, "tenant-a");
+    }
+
+    #[tokio::test]
+    async fn sync_external_addresses_replaces_registry_and_uses_center_policy() {
+        let now = Utc::now();
+        let body = serde_json::json!({
+            "lighthouse_id": "internet",
+            "generated_at": now.to_rfc3339(),
+            "tenants": [{
+                "tenant_id": "tenant-a",
+                "observed_at": "2026-12-27T16:31:01Z",
+                "received_at": "2026-12-28T16:31:19Z",
+                "truncated": false,
+                "addresses": [{
+                    "ip": "203.0.113.10",
+                    "family": "v4",
+                    "kind": "eip",
+                    "sharing": "dedicated",
+                    "port_hints": [443]
+                }],
+                "policy": {
+                    "scan_ttl_seconds": 120,
+                    "max_addresses": 4,
+                    "max_ports_per_address": 8,
+                    "max_external_targets": 16,
+                    "port_scan_enabled": true
+                }
+            }]
+        })
+        .to_string();
+        let (endpoint, rx) = one_shot_http("200 OK", body).await;
+        let client = CenterPullClient::from_http(
+            reqwest::Client::new(),
+            endpoint,
+            "internet",
+            "internet",
+            VantageKind::Internet,
+        );
+        let config = Config::parse(
+            r#"
+[server]
+listen_addr = "127.0.0.1:19500"
+
+[vantage]
+id = "internet"
+kind = "internet"
+"#,
+        )
+        .expect("config");
+        let service = Service::new(&config, Arc::new(MemoryStore::new()));
+        let count = sync_external_addresses_once(&service, &client, now)
+            .await
+            .expect("sync");
+        assert_eq!(count, 1);
+        let request = rx.await.expect("captured");
+        assert!(
+            request.starts_with(
+                "GET /api/v1/gateway/lighthouse/external-addresses?lighthouse_id=internet "
+            ),
+            "{request}"
+        );
+        let summary = service.external_scan_summary(now);
+        assert_eq!(summary.registry.len(), 1);
+        assert_eq!(summary.registry[0].ip, "203.0.113.10");
+        assert_eq!(summary.registry[0].tenant_id, "tenant-a");
+        assert_eq!(
+            summary.registry[0].expires_at,
+            now + ChronoDuration::seconds(120)
+        );
+        assert_eq!(summary.config.sync_interval_seconds, 60);
     }
 }

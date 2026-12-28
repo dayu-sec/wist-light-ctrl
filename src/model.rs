@@ -272,6 +272,35 @@ pub struct ExternalAddress {
     pub port_mappings: Vec<PortMapping>,
 }
 
+/// 中心周期下发的客户外部地址同步响应（`GET /api/v1/gateway/lighthouse/external-addresses`）。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAddressesSyncResponse {
+    #[serde(default)]
+    pub lighthouse_id: String,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub tenants: Vec<ExternalAddressesSyncTenant>,
+}
+
+/// 一个租户在同步响应中的外部地址与扫描策略。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAddressesSyncTenant {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub observed_at: Option<String>,
+    #[serde(default)]
+    pub received_at: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub addresses: Vec<ExternalAddress>,
+    #[serde(default)]
+    pub policy: ExternalTargetPolicy,
+}
+
 /// 中心下发的 `external_target_policy`（缺省字段回落契约默认值）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -312,6 +341,7 @@ pub enum ExternalScanState {
     Scanned,
     Partial,
     Failed,
+    Pending,
 }
 
 impl ExternalScanState {
@@ -321,6 +351,7 @@ impl ExternalScanState {
             Self::Scanned => "scanned",
             Self::Partial => "partial",
             Self::Failed => "failed",
+            Self::Pending => "pending",
         }
     }
 }

@@ -20,7 +20,8 @@ use crate::config::{Config, LimitsConfig};
 use crate::external_scan::{ExternalScanManager, ExternalScanSummary};
 use crate::identity::AgentIdentity;
 use crate::model::{
-    BindingClaim, Family, ProbeResult, ProbeTarget, Protocol, PulledTask, VantageKind,
+    BindingClaim, ExternalAddressesSyncTenant, Family, ProbeResult, ProbeTarget, Protocol,
+    PulledTask, VantageKind,
 };
 use crate::probe::{build_result, probe_external_targets, probe_targets, verify_binding};
 use crate::store::{StartOutcome, TaskRecord, TaskStatus, TaskStore};
@@ -221,7 +222,7 @@ pub struct Service {
     max_targets: usize,
     retention_after_expiry_secs: u64,
     limits: LimitsConfig,
-    external_scan: ExternalScanManager,
+    external_scan: std::sync::Arc<ExternalScanManager>,
     rate: Mutex<RateState>,
 }
 
@@ -237,7 +238,9 @@ impl Service {
             max_targets: config.probe.max_targets_per_task,
             retention_after_expiry_secs: config.storage.retention_after_expiry_secs,
             limits: config.limits.clone(),
-            external_scan: ExternalScanManager::new(config.external_scan.clone()),
+            external_scan: std::sync::Arc::new(ExternalScanManager::new(
+                config.external_scan.clone(),
+            )),
             rate: Mutex::new(RateState::default()),
         }
     }
@@ -247,9 +250,29 @@ impl Service {
         self.external_scan.summary(now)
     }
 
-    /// 后台周期扫描一次（manifest：只扫授权窗口内的注册地址 + 过期缓存）。返回本次扫描数。
+    /// 后台周期扫描一次（只扫授权窗口内的注册地址 + 过期缓存）。返回本次扫描数。
     pub async fn run_external_scan_tick(&self) -> usize {
         self.external_scan.scan_tick(Utc::now()).await
+    }
+
+    /// 异步触发一次后台外部扫描（不阻塞调用方；已有扫描在跑时自动跳过）。
+    pub fn kick_external_scan(&self) {
+        let manager = self.external_scan.clone();
+        tokio::spawn(async move {
+            let scanned = manager.scan_tick(Utc::now()).await;
+            if scanned > 0 {
+                log::info!("event=ExternalScanTick scanned={scanned}");
+            }
+        });
+    }
+
+    /// 应用中心周期同步的客户外部地址清单（全量替换注册表）。
+    pub fn apply_external_addresses_sync(
+        &self,
+        tenants: &[ExternalAddressesSyncTenant],
+        now: DateTime<Utc>,
+    ) {
+        self.external_scan.replace_registry(tenants, now);
     }
 
     pub fn store_kind(&self) -> &'static str {
@@ -621,6 +644,10 @@ impl Service {
         }
 
         let started_at = Utc::now();
+        if !record.external_addresses.is_empty() {
+            // claim 只读缓存；缺缓存时返回 pending，同时确保后台扫描已启动。
+            self.kick_external_scan();
+        }
         let external_policy = record.external_target_policy.clone().unwrap_or_default();
         let external_fut = async {
             if record.external_addresses.is_empty() {
@@ -1608,6 +1635,8 @@ connect_timeout_ms = 200
         ];
         task.external_target_policy = Some(ExternalTargetPolicy::default());
         svc.ingest_center_task(task, now).await.expect("ingest");
+        // 后台扫描由周期同步/定时任务完成；claim 本身不再冷扫描。
+        assert_eq!(svc.run_external_scan_tick().await, 1);
 
         let first = svc
             .claim(
@@ -1626,9 +1655,9 @@ connect_timeout_ms = 200
         assert_eq!(first.external_targets.len(), 1);
         let ext = &first.external_targets[0];
         assert_eq!(ext.ip, "127.0.0.1");
-        assert_eq!(ext.port_source, ExternalPortSource::ScanFresh);
+        assert_eq!(ext.port_source, ExternalPortSource::ScanCache);
         let scan = ext.scan.as_ref().expect("scan");
-        assert_eq!(scan.state, ExternalScanState::Scanned);
+        assert_eq!(scan.state, ExternalScanState::CacheHit);
         assert_eq!(scan.open_ports_count, 1);
         assert_eq!(ext.results.len(), 1, "P3 对开放端口逐目标探测");
         assert_eq!(ext.results[0].port, open_port);
@@ -1637,7 +1666,7 @@ connect_timeout_ms = 200
         let serialized = serde_json::to_value(&first).expect("json");
         assert_eq!(
             serialized["external_targets"][0]["port_source"],
-            "scan_fresh"
+            "scan_cache"
         );
         assert_eq!(
             serialized["external_targets"][0]["results"][0]["port"],
@@ -1836,6 +1865,7 @@ connect_timeout_ms = 200
             ..ExternalTargetPolicy::default()
         });
         svc.ingest_center_task(task, now).await.expect("ingest");
+        assert_eq!(svc.run_external_scan_tick().await, 1);
 
         let result = svc
             .claim(
