@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## [0.8.0-alpha] - 2026-12-28
+
+### 新增
+
+- **周期同步客户外部地址并后台扫描**：`CenterPullClient` 拉取 `GET /api/v1/gateway/lighthouse/external-addresses`，
+  按 `[external_scan].sync_interval_seconds`（默认 60s）同步清单；注册表按清单全量替换（消失的 IP 停扫并清缓存），
+  同步后异步触发后台扫描。新增配置项 `sync_interval_seconds`。
+- **claim 不再同步冷扫描**：claim 只读扫描缓存；缓存缺失/过期时快速返回 `external_targets` 与
+  `scan.state=pending`、`results=[]`，不再因 16 地址冷扫描拖过 agentd 15s 认领超时；后台扫描加防重入，
+  成功结果命中 `scan_cache`，失败/不完整保留 `partial`/`failed`。
+
 ## [0.7.0-alpha] - 2026-12-28
 
 ### 新增
