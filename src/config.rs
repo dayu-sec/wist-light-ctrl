@@ -32,6 +32,10 @@ pub struct Config {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    /// 客户外部地址开放端口扫描（`[external_scan]`；无 `enabled` 开关——是否扫描由中心
+    /// 下发的 `external_target_policy.port_scan_enabled` 决定）。
+    #[serde(default)]
+    pub external_scan: ExternalScanConfig,
     /// 配置了才启用 mTLS；未配置时服务可启动，但所有 API 因无已验证身份而拒绝。
     #[serde(default)]
     pub identity: Option<IdentityConfig>,
@@ -262,6 +266,62 @@ fn default_retention_after_expiry_secs() -> u64 {
     300
 }
 
+/// 客户外部地址开放端口扫描（`[external_scan]`）。
+///
+/// 无 `enabled` 开关：是否扫描由中心下发的 `external_target_policy.port_scan_enabled` 决定；
+/// 本节只配置候选端口、并发、超时、单地址安全上限与后台周期。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalScanConfig {
+    /// 显式候选端口集（非空时优先于 `profile`）；每项 1..=65535。
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// 端口候选档位：`common`（默认，有界常见端口集）或 `full`（1..=65535，按 max_ports_per_address 截断）。
+    #[serde(default = "default_external_scan_profile")]
+    pub profile: String,
+    /// 同时在飞的 TCP connect 数上限。
+    #[serde(default = "default_external_scan_concurrency")]
+    pub concurrency: usize,
+    /// 单个外部端口 connect 超时（毫秒）。
+    #[serde(default = "default_external_scan_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// 单地址本地安全上限（与中心策略 `max_ports_per_address` 取较小值）。
+    #[serde(default = "default_external_scan_max_ports_per_address")]
+    pub max_ports_per_address: usize,
+    /// 后台周期扫描间隔（秒）。
+    #[serde(default = "default_external_scan_interval_seconds")]
+    pub interval_seconds: u64,
+}
+
+fn default_external_scan_profile() -> String {
+    "common".to_string()
+}
+fn default_external_scan_concurrency() -> usize {
+    16
+}
+fn default_external_scan_connect_timeout_ms() -> u64 {
+    500
+}
+fn default_external_scan_max_ports_per_address() -> usize {
+    64
+}
+fn default_external_scan_interval_seconds() -> u64 {
+    300
+}
+
+impl Default for ExternalScanConfig {
+    fn default() -> Self {
+        Self {
+            ports: Vec::new(),
+            profile: default_external_scan_profile(),
+            concurrency: default_external_scan_concurrency(),
+            connect_timeout_ms: default_external_scan_connect_timeout_ms(),
+            max_ports_per_address: default_external_scan_max_ports_per_address(),
+            interval_seconds: default_external_scan_interval_seconds(),
+        }
+    }
+}
+
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
@@ -385,6 +445,7 @@ impl Config {
         if self.storage.retention_after_expiry_secs == 0 {
             bail!("storage.retention_after_expiry_secs must be > 0");
         }
+        validate_external_scan(&self.external_scan)?;
         if let Some(identity) = &self.identity {
             validate_identity(identity)?;
         }
@@ -393,6 +454,32 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_external_scan(scan: &ExternalScanConfig) -> anyhow::Result<()> {
+    let profile = scan.profile.trim();
+    if !matches!(profile, "common" | "full") {
+        bail!(
+            "external_scan.profile must be common|full, got {:?}",
+            scan.profile
+        );
+    }
+    if scan.ports.contains(&0) {
+        bail!("external_scan.ports must be in 1..=65535");
+    }
+    if scan.concurrency == 0 {
+        bail!("external_scan.concurrency must be > 0");
+    }
+    if scan.connect_timeout_ms == 0 {
+        bail!("external_scan.connect_timeout_ms must be > 0");
+    }
+    if scan.max_ports_per_address == 0 {
+        bail!("external_scan.max_ports_per_address must be > 0");
+    }
+    if scan.interval_seconds == 0 {
+        bail!("external_scan.interval_seconds must be > 0");
+    }
+    Ok(())
 }
 
 fn validate_cidr(label: &str, value: &str) -> anyhow::Result<()> {
@@ -797,5 +884,40 @@ client_key_path = "/etc/wist-light/center-client.key.pem"
         );
         let err = Config::parse_with(&raw, &EnvDict::new()).unwrap_err();
         assert!(err.to_string().contains("SEC_WIST_LIGHT_PG_PASSWORD"));
+    }
+
+    #[test]
+    fn external_scan_section_defaults_and_validates() {
+        let config = Config::parse(EXAMPLE).expect("parse");
+        assert_eq!(config.external_scan, ExternalScanConfig::default());
+        assert_eq!(config.external_scan.profile, "common");
+        assert!(config.external_scan.ports.is_empty());
+        assert_eq!(config.external_scan.concurrency, 16);
+        assert_eq!(config.external_scan.connect_timeout_ms, 500);
+        assert_eq!(config.external_scan.max_ports_per_address, 64);
+        assert_eq!(config.external_scan.interval_seconds, 300);
+
+        let explicit = format!(
+            "{EXAMPLE}\n[external_scan]\nports = [443, 80]\nprofile = \"full\"\nconcurrency = 4\nconnect_timeout_ms = 100\nmax_ports_per_address = 8\ninterval_seconds = 30\n"
+        );
+        let config = Config::parse(&explicit).expect("parse explicit");
+        assert_eq!(config.external_scan.ports, vec![443, 80]);
+        assert_eq!(config.external_scan.profile, "full");
+        assert_eq!(config.external_scan.concurrency, 4);
+        assert_eq!(config.external_scan.connect_timeout_ms, 100);
+        assert_eq!(config.external_scan.max_ports_per_address, 8);
+        assert_eq!(config.external_scan.interval_seconds, 30);
+
+        for bad in [
+            "profile = \"weird\"",
+            "concurrency = 0",
+            "connect_timeout_ms = 0",
+            "max_ports_per_address = 0",
+            "interval_seconds = 0",
+            "ports = [0, 443]",
+        ] {
+            let text = format!("{EXAMPLE}\n[external_scan]\n{bad}\n");
+            assert!(Config::parse(&text).is_err(), "must reject {bad}");
+        }
     }
 }

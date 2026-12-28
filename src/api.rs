@@ -61,6 +61,7 @@ pub fn health_router(state: AppState) -> Router {
         .route("/livez", get(livez))
         .route("/healthz", get(healthz))
         .route("/api/v1/admin/probe-records", get(list_probe_records))
+        .route("/api/v1/admin/external-scan", get(list_external_scan))
         .with_state(state)
 }
 
@@ -116,6 +117,27 @@ async fn list_probe_records(
         "vantage_id": state.vantage_id,
         "vantage_kind": state.vantage_kind.as_str(),
         "records": records.iter().map(record_view).collect::<Vec<_>>(),
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// 外部地址扫描缓存摘要（`GET /api/v1/admin/external-scan`；需 admin bearer；不含 token）。
+async fn list_external_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_admin_bearer(&state, &headers)?;
+    let summary = state.service.external_scan_summary(Utc::now());
+    let mut response = Json(json!({
+        "vantage_id": state.vantage_id,
+        "vantage_kind": state.vantage_kind.as_str(),
+        "config": summary.config,
+        "registry": summary.registry,
+        "cache": summary.cache,
     }))
     .into_response();
     response

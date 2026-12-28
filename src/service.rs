@@ -17,11 +17,12 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, LimitsConfig};
+use crate::external_scan::{ExternalScanManager, ExternalScanSummary};
 use crate::identity::AgentIdentity;
 use crate::model::{
     BindingClaim, Family, ProbeResult, ProbeTarget, Protocol, PulledTask, VantageKind,
 };
-use crate::probe::{build_result, probe_targets, verify_binding};
+use crate::probe::{build_result, probe_external_targets, probe_targets, verify_binding};
 use crate::store::{StartOutcome, TaskRecord, TaskStatus, TaskStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +221,7 @@ pub struct Service {
     max_targets: usize,
     retention_after_expiry_secs: u64,
     limits: LimitsConfig,
+    external_scan: ExternalScanManager,
     rate: Mutex<RateState>,
 }
 
@@ -235,8 +237,19 @@ impl Service {
             max_targets: config.probe.max_targets_per_task,
             retention_after_expiry_secs: config.storage.retention_after_expiry_secs,
             limits: config.limits.clone(),
+            external_scan: ExternalScanManager::new(config.external_scan.clone()),
             rate: Mutex::new(RateState::default()),
         }
+    }
+
+    /// 外部扫描只读摘要（管理面 `GET /api/v1/admin/external-scan`）。
+    pub fn external_scan_summary(&self, now: DateTime<Utc>) -> ExternalScanSummary {
+        self.external_scan.summary(now)
+    }
+
+    /// 后台周期扫描一次（manifest：只扫授权窗口内的注册地址 + 过期缓存）。返回本次扫描数。
+    pub async fn run_external_scan_tick(&self) -> usize {
+        self.external_scan.scan_tick(Utc::now()).await
     }
 
     pub fn store_kind(&self) -> &'static str {
@@ -386,6 +399,15 @@ impl Service {
         }
 
         self.purge(now).await;
+        let external_policy = task.external_target_policy.clone().unwrap_or_default();
+        if !task.external_addresses.is_empty() {
+            self.external_scan.register_task(
+                &tenant_id,
+                &task.external_addresses,
+                &external_policy,
+                now,
+            );
+        }
         let record = TaskRecord {
             probe_id,
             tenant_id,
@@ -401,6 +423,8 @@ impl Service {
             revoked_at: None,
             status: TaskStatus::Pending,
             result: None,
+            external_addresses: task.external_addresses,
+            external_target_policy: task.external_target_policy,
         };
         self.store.insert(record).await.map_err(storage_error)?;
         Ok(IngestOutcome::Inserted)
@@ -597,6 +621,28 @@ impl Service {
         }
 
         let started_at = Utc::now();
+        let external_policy = record.external_target_policy.clone().unwrap_or_default();
+        let external_fut = async {
+            if record.external_addresses.is_empty() {
+                Vec::new()
+            } else {
+                let plans = self
+                    .external_scan
+                    .external_target_plans_for_task(
+                        &record.tenant_id,
+                        &record.external_addresses,
+                        &external_policy,
+                        now,
+                    )
+                    .await;
+                probe_external_targets(
+                    plans,
+                    self.connect_timeout,
+                    self.external_scan.config().concurrency,
+                )
+                .await
+            }
+        };
         let binding_fut = async {
             match binding.as_ref() {
                 Some(claim) => Some(
@@ -612,9 +658,10 @@ impl Service {
                 None => None,
             }
         };
-        let (binding_result, results) = tokio::join!(
+        let (binding_result, results, external_targets) = tokio::join!(
             binding_fut,
-            probe_targets(observed_ip, &targets, self.connect_timeout)
+            probe_targets(observed_ip, &targets, self.connect_timeout),
+            external_fut
         );
         let finished_at = Utc::now();
         let mut result = build_result(
@@ -631,6 +678,7 @@ impl Service {
             finished_at,
         );
         result.binding = binding_result;
+        result.external_targets = external_targets;
 
         let complete_result = self.store.complete(probe_id, &result, finished_at).await;
         self.release_agent(&agent_key, tenant);
@@ -689,7 +737,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::config::{Config, LimitsConfig, StorageConfig};
-    use crate::model::{BindingOutcome, Family, ProbeMode, ProbeTarget, Protocol, TargetOutcome};
+    use crate::model::{
+        BindingOutcome, ExternalPortSource, ExternalScanState, ExternalTargetPolicy, Family,
+        ProbeMode, ProbeTarget, Protocol, TargetOutcome,
+    };
     use crate::probe::binding_mac;
     use crate::store::MemoryStore;
     use std::net::Ipv4Addr;
@@ -728,6 +779,8 @@ id = "vantage-test-1"
             probe_token: token.into(),
             created_at: Some(now),
             expires_at: now + ChronoDuration::seconds(60),
+            external_addresses: Vec::new(),
+            external_target_policy: None,
         }
     }
 
@@ -1506,5 +1559,305 @@ kind = "internal"
             .await
             .expect("claim after invalid binding");
         assert!(retry.binding.is_none());
+    }
+
+    /// P2：认领探测结果带外部地址扫描信息（scan_fresh → cache），hints 模式只给 atlas_hint；
+    /// 旧任务（无外部地址）结果不出现 external_targets。
+    #[tokio::test]
+    async fn claim_includes_external_targets_scans_cache_and_hints() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let cfg = Config::parse(&format!(
+            r#"
+[server]
+listen_addr = "127.0.0.1:19500"
+
+[vantage]
+id = "vantage-test-1"
+
+[external_scan]
+ports = [{open_port}, {closed_port}]
+connect_timeout_ms = 200
+"#
+        ))
+        .expect("config");
+        let svc = Service::new(&cfg, Arc::new(MemoryStore::new()));
+        let now = Utc::now();
+        let observed = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let mut task = pulled("prb_ext", "plt_ext", now);
+        task.external_addresses = vec![
+            serde_json::from_value(serde_json::json!({
+                "ip": "127.0.0.1",
+                "family": "v4",
+                "kind": "eip",
+                "sharing": "dedicated"
+            }))
+            .expect("external address"),
+        ];
+        task.external_target_policy = Some(ExternalTargetPolicy::default());
+        svc.ingest_center_task(task, now).await.expect("ingest");
+
+        let first = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_ext",
+                "plt_ext",
+                &[open_port],
+                None,
+                observed,
+                now,
+            )
+            .await
+            .expect("claim");
+        assert_eq!(first.external_targets.len(), 1);
+        let ext = &first.external_targets[0];
+        assert_eq!(ext.ip, "127.0.0.1");
+        assert_eq!(ext.port_source, ExternalPortSource::ScanFresh);
+        let scan = ext.scan.as_ref().expect("scan");
+        assert_eq!(scan.state, ExternalScanState::Scanned);
+        assert_eq!(scan.open_ports_count, 1);
+        assert_eq!(ext.results.len(), 1, "P3 对开放端口逐目标探测");
+        assert_eq!(ext.results[0].port, open_port);
+        assert_eq!(ext.results[0].outcome, TargetOutcome::Reachable);
+        assert!(ext.results[0].started_at <= ext.results[0].finished_at);
+        let serialized = serde_json::to_value(&first).expect("json");
+        assert_eq!(
+            serialized["external_targets"][0]["port_source"],
+            "scan_fresh"
+        );
+        assert_eq!(
+            serialized["external_targets"][0]["results"][0]["port"],
+            open_port
+        );
+        assert_eq!(
+            serialized["external_targets"][0]["results"][0]["outcome"],
+            "reachable"
+        );
+
+        // 重复认领幂等：返回同一份外部结果。
+        let again = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_ext",
+                "plt_ext",
+                &[open_port],
+                None,
+                observed,
+                now,
+            )
+            .await
+            .expect("idempotent claim");
+        assert_eq!(again.external_targets, first.external_targets);
+
+        // 新建第二个任务验证缓存命中（cache_hit / scan_cache）。
+        let mut second_task = pulled("prb_ext_cache", "plt_ext_cache", now);
+        second_task.external_addresses = vec![
+            serde_json::from_value(serde_json::json!({
+                "ip": "127.0.0.1",
+                "family": "v4",
+                "kind": "eip",
+                "sharing": "dedicated"
+            }))
+            .expect("external address"),
+        ];
+        second_task.external_target_policy = Some(ExternalTargetPolicy::default());
+        svc.ingest_center_task(second_task, now)
+            .await
+            .expect("ingest second");
+        let cached = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_ext_cache",
+                "plt_ext_cache",
+                &[open_port],
+                None,
+                observed,
+                now,
+            )
+            .await
+            .expect("claim cache");
+        assert_eq!(
+            cached.external_targets[0].port_source,
+            ExternalPortSource::ScanCache
+        );
+        let scan = cached.external_targets[0].scan.as_ref().expect("scan");
+        assert_eq!(scan.state, ExternalScanState::CacheHit);
+        assert_eq!(scan.open_ports_count, 1);
+        assert_eq!(cached.external_targets[0].results.len(), 1);
+        assert_eq!(
+            cached.external_targets[0].results[0].outcome,
+            TargetOutcome::Reachable
+        );
+
+        // hints 模式（port_scan_enabled=false）：atlas_hint 且省略 scan。
+        let mut hints_task = pulled("prb_hints", "plt_hints", now);
+        hints_task.external_addresses = vec![
+            serde_json::from_value(serde_json::json!({
+                "ip": "203.0.113.10",
+                "kind": "eip",
+                "sharing": "dedicated",
+                "port_hints": [443, 80]
+            }))
+            .expect("external address"),
+        ];
+        hints_task.external_target_policy = Some(ExternalTargetPolicy {
+            port_scan_enabled: false,
+            ..ExternalTargetPolicy::default()
+        });
+        svc.ingest_center_task(hints_task, now)
+            .await
+            .expect("ingest hints");
+        let hints = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_hints",
+                "plt_hints",
+                &[open_port],
+                None,
+                observed,
+                now,
+            )
+            .await
+            .expect("claim hints");
+        assert_eq!(hints.external_targets.len(), 1);
+        assert_eq!(
+            hints.external_targets[0].port_source,
+            ExternalPortSource::AtlasHint
+        );
+        assert!(hints.external_targets[0].scan.is_none());
+        assert_eq!(hints.external_targets[0].results.len(), 2);
+        let hint_ports: Vec<u16> = hints.external_targets[0]
+            .results
+            .iter()
+            .map(|result| result.port)
+            .collect();
+        assert_eq!(hint_ports, vec![80, 443], "hint 端口按升序探测");
+        for result in &hints.external_targets[0].results {
+            assert!(result.started_at <= result.finished_at);
+        }
+
+        // 旧任务（无外部地址）：结果不包含 external_targets。
+        svc.ingest_center_task(pulled("prb_old", "plt_old", now), now)
+            .await
+            .expect("ingest old");
+        let old = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_old",
+                "plt_old",
+                &[open_port],
+                None,
+                observed,
+                now,
+            )
+            .await
+            .expect("claim old");
+        assert!(old.external_targets.is_empty());
+        let serialized = serde_json::to_value(&old).expect("json");
+        assert!(
+            serialized.get("external_targets").is_none(),
+            "无外部目标时省略字段（旧 agentd 兼容）：{serialized}"
+        );
+    }
+
+    /// P3：外部目标探测受 `max_external_targets` 预算截断，且截断显式标记在 `scan.truncated`。
+    #[tokio::test]
+    async fn claim_external_probe_respects_budget_and_marks_truncated() {
+        let first = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port_a = first.local_addr().unwrap().port();
+        let second = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port_b = second.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = first.accept().await {
+                drop(stream);
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = second.accept().await {
+                drop(stream);
+            }
+        });
+
+        let cfg = Config::parse(&format!(
+            r#"
+[server]
+listen_addr = "127.0.0.1:19501"
+
+[vantage]
+id = "vantage-test-1"
+
+[external_scan]
+ports = [{port_a}, {port_b}]
+connect_timeout_ms = 200
+"#
+        ))
+        .expect("config");
+        let svc = Service::new(&cfg, Arc::new(MemoryStore::new()));
+        let now = Utc::now();
+        let observed = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let mut task = pulled("prb_ext_budget", "plt_ext_budget", now);
+        task.external_addresses = vec![
+            serde_json::from_value(serde_json::json!({
+                "ip": "127.0.0.1",
+                "kind": "eip",
+                "sharing": "dedicated"
+            }))
+            .expect("external address"),
+        ];
+        task.external_target_policy = Some(ExternalTargetPolicy {
+            max_external_targets: 1,
+            ..ExternalTargetPolicy::default()
+        });
+        svc.ingest_center_task(task, now).await.expect("ingest");
+
+        let result = svc
+            .claim(
+                "tenant-a",
+                "env-dev",
+                "agent-1",
+                "prb_ext_budget",
+                "plt_ext_budget",
+                &[port_a],
+                None,
+                observed,
+                now,
+            )
+            .await
+            .expect("claim");
+        assert_eq!(result.external_targets.len(), 1);
+        let ext = &result.external_targets[0];
+        let scan = ext.scan.as_ref().expect("scan");
+        assert_eq!(scan.open_ports_count, 1);
+        assert!(scan.truncated, "预算截断必须显式标记");
+        assert_eq!(ext.results.len(), 1, "只探测预算内的 1 个端口");
+        assert_eq!(ext.results[0].port, port_a.min(port_b));
+        assert_eq!(ext.results[0].outcome, TargetOutcome::Reachable);
     }
 }

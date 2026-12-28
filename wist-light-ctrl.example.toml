@@ -47,6 +47,16 @@ max_active_tasks_per_agent = 8
 # 过期后保留多久（秒），用于幂等重试与生命周期。
 retention_after_expiry_secs = 300
 
+# 客户外部地址开放端口扫描（P2）：无 enabled 开关——是否扫描由中心许可的
+# `external_target_policy.port_scan_enabled` 决定。默认有界常见端口集；全端口需显式配置。
+[external_scan]
+profile = "common"                 # common | full
+# ports = [443, 80, 8080]          # 显式候选端口（优先于 profile）
+concurrency = 16
+connect_timeout_ms = 500
+max_ports_per_address = 64
+interval_seconds = 300
+
 # 向中心拉取测试许可（复用 gateway 节点 mTLS 认证）。配置了才执行；
 # 启动时先向中心注册灯塔节点，再按 poll_interval_seconds 拉取发给自己的许可。
 # [center]

@@ -1,6 +1,7 @@
 //! TCP IPv4 可达性探测（只做握手即断，不发应用层数据）。
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -9,12 +10,13 @@ use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::external_scan::ExternalTargetPlan;
 use crate::model::{
-    BindingOutcome, BindingResult, ProbeMode, ProbeResult, ProbeTarget, TargetOutcome,
-    TargetResult, VantageKind,
+    BindingOutcome, BindingResult, ExternalTarget, ExternalTargetResult, Family, ProbeMode,
+    ProbeResult, ProbeTarget, Protocol, TargetOutcome, TargetResult, VantageKind,
 };
 
-/// 对源 IP 上的全部目标**并发**做 TCP connect（只握手即断）。
+/// 对观测源 IP 上的全部目标**并发**做 TCP connect（只握手即断）。
 ///
 /// 并发的原因：串行时 N 个超时目标最坏要 N × timeout；agentd 的认领请求超时
 /// （默认 15s）会先到，灯塔已经进入 probing、agentd 却拿到超时 —— 明明测了却只能报 unknown。
@@ -37,6 +39,87 @@ pub async fn probe_targets(
     }
     pairs.sort_by_key(|(index, _)| *index);
     pairs.into_iter().map(|(_, result)| result).collect()
+}
+
+/// 对外部地址探测计划里的开放/提示端口做 TCP 握手即断探测并填充 `results[]`。
+///
+/// 每目标单独记录 `started_at`/`finished_at`（供 agentd 与同窗口本机入站 SYN 对齐）；
+/// 所有外部目标共享同一个 `concurrency` 信号量（不突破本地外部探测上限）。
+/// 结果保持输入 order、每地址内端口升序。
+pub async fn probe_external_targets(
+    mut plans: Vec<ExternalTargetPlan>,
+    timeout: Duration,
+    concurrency: usize,
+) -> Vec<ExternalTarget> {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let mut set = tokio::task::JoinSet::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let Ok(ip) = plan.target.ip.trim().parse::<Ipv4Addr>() else {
+            continue;
+        };
+        for &port in &plan.ports {
+            if port == 0 {
+                continue;
+            }
+            let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                break;
+            };
+            set.spawn(async move {
+                let _permit = permit;
+                (index, probe_external_one(ip, port, timeout).await)
+            });
+        }
+    }
+    let mut buckets: Vec<Vec<(u16, ExternalTargetResult)>> =
+        plans.iter().map(|_| Vec::new()).collect();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((index, (port, result))) = joined
+            && let Some(bucket) = buckets.get_mut(index)
+        {
+            bucket.push((port, result));
+        }
+    }
+    for (plan, mut bucket) in plans.iter_mut().zip(buckets) {
+        bucket.sort_by_key(|(port, _)| *port);
+        plan.target.results = bucket.into_iter().map(|(_, result)| result).collect();
+    }
+    plans.into_iter().map(|plan| plan.target).collect()
+}
+
+async fn probe_external_one(
+    ip: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> (u16, ExternalTargetResult) {
+    let started_at = Utc::now();
+    let started = Instant::now();
+    let addr = SocketAddr::new(IpAddr::V4(ip), port);
+    let outcome = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => {
+            // 不发送任何应用层数据；连接建立即视为可达，随后关闭。
+            drop(stream);
+            (TargetOutcome::Reachable, None)
+        }
+        Ok(Err(err)) => classify_io_error(&err),
+        Err(_) => (
+            TargetOutcome::Timeout,
+            Some("connect timed out".to_string()),
+        ),
+    };
+    let finished_at = Utc::now();
+    (
+        port,
+        ExternalTargetResult {
+            proto: Protocol::Tcp,
+            family: Family::V4,
+            port,
+            outcome: outcome.0,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detail: outcome.1,
+            started_at,
+            finished_at,
+        },
+    )
 }
 
 /// 观测源地址归一到 IPv4：双栈监听下 `peer.ip()` 可能是 `::ffff:a.b.c.d`。
@@ -261,6 +344,7 @@ pub fn build_result(
         binding: None,
         started_at,
         finished_at,
+        external_targets: Vec::new(),
     }
 }
 
@@ -332,6 +416,110 @@ mod tests {
         .await;
         assert_eq!(results[0].outcome, TargetOutcome::Reachable);
         assert_eq!(results[1].outcome, TargetOutcome::Refused);
+    }
+
+    /// 外部目标逐端口探测：记录逐目标时间窗、吞吐保持端口顺序、共享并发上限。
+    #[tokio::test]
+    async fn external_targets_are_probed_with_time_windows() {
+        use crate::external_scan::ExternalTargetPlan;
+        use crate::model::{
+            AddressSharing, ExternalAddressKind, ExternalPortSource, ExternalTarget,
+        };
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let plan = ExternalTargetPlan {
+            target: ExternalTarget {
+                ip: "127.0.0.1".into(),
+                family: Family::V4,
+                kind: ExternalAddressKind::Eip,
+                sharing: AddressSharing::Dedicated,
+                provider: None,
+                external_ref: None,
+                port_source: ExternalPortSource::ScanFresh,
+                scan: None,
+                port_mappings: Vec::new(),
+                results: Vec::new(),
+            },
+            ports: vec![closed_port, open_port],
+        };
+        let probed = probe_external_targets(vec![plan], Duration::from_millis(500), 2).await;
+        assert_eq!(probed.len(), 1);
+        let results = &probed[0].results;
+        assert_eq!(results.len(), 2);
+        assert!(results[0].port < results[1].port, "端口升序");
+        let open_result = results
+            .iter()
+            .find(|result| result.port == open_port)
+            .expect("open port result");
+        let closed_result = results
+            .iter()
+            .find(|result| result.port == closed_port)
+            .expect("closed port result");
+        assert_eq!(open_result.outcome, TargetOutcome::Reachable);
+        assert_eq!(closed_result.outcome, TargetOutcome::Refused);
+        for result in results {
+            assert_eq!(result.proto, Protocol::Tcp);
+            assert_eq!(result.family, Family::V4);
+            assert!(result.started_at <= result.finished_at);
+        }
+    }
+
+    /// 多地址计划保持输入顺序；非法 IP / 0 端口不伪造结果也不 panic。
+    #[tokio::test]
+    async fn external_target_plans_keep_order_and_skip_invalid_entries() {
+        use crate::external_scan::ExternalTargetPlan;
+        use crate::model::{
+            AddressSharing, ExternalAddressKind, ExternalPortSource, ExternalTarget,
+        };
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let make = |ip: &str, ports: Vec<u16>| ExternalTargetPlan {
+            target: ExternalTarget {
+                ip: ip.into(),
+                family: Family::V4,
+                kind: ExternalAddressKind::Eip,
+                sharing: AddressSharing::Dedicated,
+                provider: None,
+                external_ref: None,
+                port_source: ExternalPortSource::ScanFresh,
+                scan: None,
+                port_mappings: Vec::new(),
+                results: Vec::new(),
+            },
+            ports,
+        };
+        let plans = vec![
+            make("2001:db8::1", vec![80]),
+            make("127.0.0.1", vec![0, open_port]),
+        ];
+        let probed = probe_external_targets(plans, Duration::from_millis(500), 2).await;
+        assert_eq!(probed.len(), 2, "输出保持输入 order");
+        assert_eq!(probed[0].ip, "2001:db8::1");
+        assert!(probed[0].results.is_empty(), "非法 IPv4 不伪造结果");
+        assert_eq!(probed[1].ip, "127.0.0.1");
+        assert_eq!(probed[1].results.len(), 1, "端口 0 被跳过");
+        assert_eq!(probed[1].results[0].port, open_port);
+        assert_eq!(probed[1].results[0].outcome, TargetOutcome::Reachable);
     }
 
     /// 并发探测后结果仍按输入的 targets 顺序返回（报告行顺序不能乱）。

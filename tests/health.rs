@@ -11,7 +11,7 @@ use tower::ServiceExt;
 use wist_light_ctrl::api::{AppState, health_router, router};
 use wist_light_ctrl::config::Config;
 use wist_light_ctrl::identity::AgentIdentity;
-use wist_light_ctrl::model::{ProbeMode, PulledTask, VantageKind};
+use wist_light_ctrl::model::{ExternalTargetPolicy, ProbeMode, PulledTask, VantageKind};
 use wist_light_ctrl::service::Service;
 use wist_light_ctrl::store::MemoryStore;
 
@@ -64,6 +64,8 @@ fn pulled_task(probe_id: &str, token: &str) -> PulledTask {
         probe_token: token.into(),
         created_at: Some(now),
         expires_at: now + ChronoDuration::seconds(60),
+        external_addresses: Vec::new(),
+        external_target_policy: None,
     }
 }
 
@@ -248,6 +250,8 @@ async fn pulled_task_is_claimed_with_tcp_probe() {
                 probe_token: "plt_shared".into(),
                 created_at: Some(now),
                 expires_at: now + ChronoDuration::seconds(60),
+                external_addresses: Vec::new(),
+                external_target_policy: None,
             },
             now,
         )
@@ -362,6 +366,57 @@ async fn claim_rejects_oversized_ports_body() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn external_scan_endpoint_reports_registry_and_cache_without_tokens() {
+    let (state, service) = state_with_service();
+    let now = Utc::now();
+    let mut task = pulled_task("prb_ext", "plt_ext");
+    task.external_addresses = vec![
+        serde_json::from_value(json!({
+            "ip": "203.0.113.10",
+            "family": "v4",
+            "kind": "eip",
+            "sharing": "dedicated",
+            "port_hints": [443]
+        }))
+        .expect("external address"),
+    ];
+    task.external_target_policy = Some(ExternalTargetPolicy::default());
+    service.ingest_center_task(task, now).await.expect("ingest");
+
+    let app = health_router(state);
+    let request = Request::builder()
+        .uri("/api/v1/admin/external-scan")
+        .header("authorization", "Bearer test-admin-token")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["vantage_id"], "vantage-test-1");
+    assert_eq!(body["config"]["profile"], "common");
+    assert_eq!(body["registry"].as_array().unwrap().len(), 1);
+    assert_eq!(body["registry"][0]["ip"], "203.0.113.10");
+    assert_eq!(body["registry"][0]["sharing"], "dedicated");
+    assert!(body["cache"].as_array().unwrap().is_empty());
+    assert!(
+        !body.to_string().contains("token"),
+        "summary must not expose tokens: {body}"
+    );
+
+    let unauthorized = Request::builder()
+        .uri("/api/v1/admin/external-scan")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(unauthorized).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

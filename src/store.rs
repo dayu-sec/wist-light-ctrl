@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::model::{ProbeMode, ProbeResult, ProbeTarget};
+use crate::model::{ExternalAddress, ExternalTargetPolicy, ProbeMode, ProbeResult, ProbeTarget};
 
 /// 任务状态（闭集）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +74,10 @@ pub struct TaskRecord {
     pub revoked_at: Option<DateTime<Utc>>,
     pub status: TaskStatus,
     pub result: Option<ProbeResult>,
+    /// 许可携带的客户外部地址（旧数据为空）。
+    pub external_addresses: Vec<ExternalAddress>,
+    /// 许可携带的外部目标策略（旧数据 / 无地址时为 `None`）。
+    pub external_target_policy: Option<ExternalTargetPolicy>,
 }
 
 impl TaskRecord {
@@ -314,6 +318,8 @@ mod pg {
         revoked_at: Option<DateTime<Utc>>,
         status: String,
         result: Option<serde_json::Value>,
+        external_addresses: serde_json::Value,
+        external_target_policy: Option<serde_json::Value>,
     }
 
     fn row_to_record(row: TaskRow) -> anyhow::Result<TaskRecord> {
@@ -336,6 +342,14 @@ mod pg {
             ),
             None => None,
         };
+        let external_addresses: Vec<ExternalAddress> =
+            serde_json::from_value(row.external_addresses)
+                .map_err(|err| anyhow::anyhow!("decode task external addresses: {err}"))?;
+        let external_target_policy = row
+            .external_target_policy
+            .map(serde_json::from_value::<ExternalTargetPolicy>)
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("decode task external policy: {err}"))?;
         Ok(TaskRecord {
             probe_id: row.probe_id,
             tenant_id: row.tenant_id,
@@ -351,6 +365,8 @@ mod pg {
             revoked_at: row.revoked_at,
             status,
             result,
+            external_addresses,
+            external_target_policy,
         })
     }
 
@@ -362,11 +378,17 @@ mod pg {
 
         async fn insert(&self, record: TaskRecord) -> anyhow::Result<()> {
             let targets = serde_json::to_value(&record.targets)?;
+            let external_addresses = serde_json::to_value(&record.external_addresses)?;
+            let external_target_policy = record
+                .external_target_policy
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?;
             sqlx::query(
                 "insert into light_probe_task \
                  (probe_id, tenant_id, env_id, agent_id, gateway_id, mode, max_targets, targets, token_hash, \
-                  created_at, expires_at, revoked_at, status, result, updated_at) \
-                 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+                  created_at, expires_at, revoked_at, status, result, external_addresses, external_target_policy, updated_at) \
+                 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
             )
             .bind(&record.probe_id)
             .bind(&record.tenant_id)
@@ -388,6 +410,8 @@ mod pg {
                     .map(serde_json::to_value)
                     .transpose()?,
             )
+            .bind(external_addresses)
+            .bind(external_target_policy)
             .bind(record.created_at)
             .execute(&self.pool)
             .await?;
@@ -397,7 +421,7 @@ mod pg {
         async fn get(&self, probe_id: &str) -> anyhow::Result<Option<TaskRecord>> {
             let row = sqlx::query_as::<_, TaskRow>(
                 "select probe_id, tenant_id, env_id, agent_id, gateway_id, mode, max_targets, targets, token_hash, \
-                 created_at, expires_at, revoked_at, status, result \
+                 created_at, expires_at, revoked_at, status, result, external_addresses, external_target_policy \
                  from light_probe_task where probe_id = $1",
             )
             .bind(probe_id)
@@ -409,7 +433,7 @@ mod pg {
         async fn list_recent(&self, limit: usize) -> anyhow::Result<Vec<TaskRecord>> {
             let rows = sqlx::query_as::<_, TaskRow>(
                 "select probe_id, tenant_id, env_id, agent_id, gateway_id, mode, max_targets, targets, token_hash, \
-                 created_at, expires_at, revoked_at, status, result \
+                 created_at, expires_at, revoked_at, status, result, external_addresses, external_target_policy \
                  from light_probe_task order by created_at desc limit $1",
             )
             .bind(limit as i64)
@@ -460,7 +484,7 @@ mod pg {
             }
             let row = sqlx::query_as::<_, TaskRow>(
                 "select probe_id, tenant_id, env_id, agent_id, gateway_id, mode, max_targets, targets, token_hash, \
-                 created_at, expires_at, revoked_at, status, result \
+                 created_at, expires_at, revoked_at, status, result, external_addresses, external_target_policy \
                  from light_probe_task where probe_id = $1",
             )
             .bind(probe_id)

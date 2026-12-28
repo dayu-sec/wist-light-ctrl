@@ -35,6 +35,20 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let service = Arc::new(Service::new(&config, store));
+    // 外部地址后台周期扫描（只扫授权窗口内的注册地址；无地址时为空转）。
+    let scan_service = service.clone();
+    let scan_interval = Duration::from_secs(config.external_scan.interval_seconds.max(1));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(scan_interval);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let scanned = scan_service.run_external_scan_tick().await;
+            if scanned > 0 {
+                log::info!("event=ExternalScanTick scanned={scanned}");
+            }
+        }
+    });
     let state = AppState::new(
         service.clone(),
         config.vantage.id.clone(),

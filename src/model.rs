@@ -34,9 +34,10 @@ pub enum Protocol {
     Tcp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Family {
+    #[default]
     V4,
 }
 
@@ -73,6 +74,12 @@ pub struct PulledTask {
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+    /// 客户外部地址（仅 internet 灯塔且中心有有效快照时非空；旧中心不带 → 空）。
+    #[serde(default)]
+    pub external_addresses: Vec<ExternalAddress>,
+    /// 外部目标策略（旧中心不带 → `None`，使用本地默认策略）。
+    #[serde(default)]
+    pub external_target_policy: Option<ExternalTargetPolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,6 +171,202 @@ pub struct ProbeResult {
     pub binding: Option<BindingResult>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+    /// 外部地址扫描信息（P2：只带 `scan`，`results` 为空；无外部地址时省略）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_targets: Vec<ExternalTarget>,
+}
+
+// ── 客户外部地址（与 wist-contracts `wist.external_addresses/v1` / §18 同形状） ──
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAddressKind {
+    Eip,
+    WanIp,
+    EniPublicIp,
+    NatPublicIp,
+    LoadBalancerVip,
+    #[default]
+    Unknown,
+}
+
+impl ExternalAddressKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eip => "eip",
+            Self::WanIp => "wan_ip",
+            Self::EniPublicIp => "eni_public_ip",
+            Self::NatPublicIp => "nat_public_ip",
+            Self::LoadBalancerVip => "load_balancer_vip",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressSharing {
+    Dedicated,
+    Shared,
+    #[default]
+    Unknown,
+}
+
+impl AddressSharing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dedicated => "dedicated",
+            Self::Shared => "shared",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn conservative(self, other: Self) -> Self {
+        fn rank(sharing: AddressSharing) -> u8 {
+            match sharing {
+                AddressSharing::Dedicated => 0,
+                AddressSharing::Unknown => 1,
+                AddressSharing::Shared => 2,
+            }
+        }
+        if rank(self) >= rank(other) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PortMappingProto {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMapping {
+    pub proto: PortMappingProto,
+    pub external_port: u16,
+    pub internal_ip: String,
+    pub internal_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAddress {
+    pub ip: String,
+    #[serde(default)]
+    pub family: Family,
+    #[serde(default)]
+    pub kind: ExternalAddressKind,
+    #[serde(default)]
+    pub sharing: AddressSharing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_hints: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_mappings: Vec<PortMapping>,
+}
+
+/// 中心下发的 `external_target_policy`（缺省字段回落契约默认值）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalTargetPolicy {
+    pub scan_ttl_seconds: u64,
+    pub max_addresses: usize,
+    pub max_ports_per_address: usize,
+    pub max_external_targets: usize,
+    pub port_scan_enabled: bool,
+}
+
+impl Default for ExternalTargetPolicy {
+    fn default() -> Self {
+        Self {
+            scan_ttl_seconds: 3600,
+            max_addresses: 16,
+            max_ports_per_address: 64,
+            max_external_targets: 256,
+            port_scan_enabled: true,
+        }
+    }
+}
+
+/// 单个地址的端口来源（闭集；每个地址只取单一来源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalPortSource {
+    AtlasHint,
+    ScanCache,
+    ScanFresh,
+}
+
+/// 扫描状态（闭集：未扫描时省略整个 `scan`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalScanState {
+    CacheHit,
+    Scanned,
+    Partial,
+    Failed,
+}
+
+impl ExternalScanState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CacheHit => "cache_hit",
+            Self::Scanned => "scanned",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTargetScan {
+    pub state: ExternalScanState,
+    pub scanned_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub open_ports_count: usize,
+    pub truncated: bool,
+    pub detail: String,
+}
+
+/// 单个外部 `ip:port` 的探测结果（P3 填充；P2 为空）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTargetResult {
+    pub proto: Protocol,
+    pub family: Family,
+    pub port: u16,
+    pub outcome: TargetOutcome,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTarget {
+    pub ip: String,
+    pub family: Family,
+    pub kind: ExternalAddressKind,
+    pub sharing: AddressSharing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    pub port_source: ExternalPortSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ExternalTargetScan>,
+    /// 端口映射提示（来自客户外部地址快照；仅作本机端口匹配提示）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_mappings: Vec<PortMapping>,
+    #[serde(default)]
+    pub results: Vec<ExternalTargetResult>,
 }
 
 #[cfg(test)]
@@ -189,5 +392,127 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pulled_task_decodes_old_payload_and_external_fields() {
+        let now = Utc::now();
+        let old = serde_json::json!({
+            "probe_id": "prb_old",
+            "lighthouse_id": "internet",
+            "vantage_id": "internet",
+            "kind": "internet",
+            "tenant_id": "tenant-a",
+            "env_id": "env-dev",
+            "agent_id": "agent-1",
+            "mode": "existing_listener",
+            "targets": [],
+            "probe_token": "plt_old",
+            "expires_at": now.to_rfc3339(),
+        });
+        let decoded: PulledTask = serde_json::from_value(old).expect("old payload");
+        assert!(decoded.external_addresses.is_empty());
+        assert!(decoded.external_target_policy.is_none());
+
+        let new = serde_json::json!({
+            "probe_id": "prb_new",
+            "lighthouse_id": "internet",
+            "vantage_id": "internet",
+            "kind": "internet",
+            "tenant_id": "tenant-a",
+            "env_id": "env-dev",
+            "agent_id": "agent-1",
+            "mode": "existing_listener",
+            "targets": [],
+            "probe_token": "plt_new",
+            "expires_at": now.to_rfc3339(),
+            "external_addresses": [{
+                "ip": "203.0.113.10",
+                "family": "v4",
+                "kind": "eip",
+                "sharing": "dedicated",
+                "port_hints": [443, 80],
+                "port_mappings": [{
+                    "proto": "tcp",
+                    "external_port": 443,
+                    "internal_ip": "10.0.0.5",
+                    "internal_port": 8443
+                }]
+            }],
+            "external_target_policy": {
+                "scan_ttl_seconds": 120,
+                "max_addresses": 2,
+                "max_ports_per_address": 3,
+                "max_external_targets": 4,
+                "port_scan_enabled": false
+            }
+        });
+        let decoded: PulledTask = serde_json::from_value(new).expect("new payload");
+        assert_eq!(decoded.external_addresses.len(), 1);
+        assert_eq!(decoded.external_addresses[0].ip, "203.0.113.10");
+        assert_eq!(decoded.external_addresses[0].port_hints, vec![443, 80]);
+        assert_eq!(decoded.external_addresses[0].port_mappings.len(), 1);
+        let policy = decoded.external_target_policy.expect("policy");
+        assert_eq!(policy.scan_ttl_seconds, 120);
+        assert_eq!(policy.max_addresses, 2);
+        assert_eq!(policy.max_ports_per_address, 3);
+        assert_eq!(policy.max_external_targets, 4);
+        assert!(!policy.port_scan_enabled);
+
+        // 策略字段缺失时回落默认值。
+        let partial = serde_json::json!({
+            "probe_id": "prb_default",
+            "lighthouse_id": "internet",
+            "vantage_id": "internet",
+            "kind": "internet",
+            "tenant_id": "tenant-a",
+            "env_id": "env-dev",
+            "agent_id": "agent-1",
+            "mode": "existing_listener",
+            "targets": [],
+            "probe_token": "plt_default",
+            "expires_at": now.to_rfc3339(),
+            "external_target_policy": {}
+        });
+        let decoded: PulledTask = serde_json::from_value(partial).expect("default policy");
+        let policy = decoded.external_target_policy.expect("policy");
+        assert_eq!(policy.scan_ttl_seconds, 3600);
+        assert_eq!(policy.max_addresses, 16);
+        assert_eq!(policy.max_ports_per_address, 64);
+        assert_eq!(policy.max_external_targets, 256);
+        assert!(policy.port_scan_enabled);
+    }
+
+    #[test]
+    fn external_target_serializes_contract_shape() {
+        let now = Utc::now();
+        let target = ExternalTarget {
+            ip: "203.0.113.10".to_string(),
+            family: Family::V4,
+            kind: ExternalAddressKind::Eip,
+            sharing: AddressSharing::Dedicated,
+            provider: Some("tencentcloud".to_string()),
+            external_ref: Some("eip-1".to_string()),
+            port_source: ExternalPortSource::ScanFresh,
+            scan: Some(ExternalTargetScan {
+                state: ExternalScanState::Scanned,
+                scanned_at: now,
+                expires_at: now + chrono::Duration::seconds(3600),
+                open_ports_count: 1,
+                truncated: false,
+                detail: String::new(),
+            }),
+            port_mappings: Vec::new(),
+            results: Vec::new(),
+        };
+        let value = serde_json::to_value(&target).expect("json");
+        assert_eq!(value["ip"], "203.0.113.10");
+        assert_eq!(value["family"], "v4");
+        assert_eq!(value["kind"], "eip");
+        assert_eq!(value["sharing"], "dedicated");
+        assert_eq!(value["port_source"], "scan_fresh");
+        assert_eq!(value["scan"]["state"], "scanned");
+        assert_eq!(value["scan"]["open_ports_count"], 1);
+        assert_eq!(value["results"], serde_json::json!([]));
     }
 }

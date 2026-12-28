@@ -16,6 +16,7 @@
 pub mod api;
 pub mod center_pull;
 pub mod config;
+pub mod external_scan;
 pub mod identity;
 pub mod model;
 pub mod probe;
