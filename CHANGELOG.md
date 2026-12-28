@@ -1,5 +1,33 @@
 # CHANGELOG
 
+## [0.7.0-alpha] - 2026-12-28
+
+### 新增
+
+- **外部目标端口实测（P3）**：claim 时对 `external_targets[]` 中扫描/提示得到的每个端口做 TCP
+  握手即断探测，填充 `results[]`（`outcome` / `latency_ms` / `detail` / 逐目标 `started_at` /
+  `finished_at` 时间窗）；结果按端口升序，幂等写入任务账本。
+- `ExternalTarget` 新增可选 `port_mappings[]`（来自客户外部地址快照，供 agentd 做本机端口
+  匹配提示）；外部探测共享 `[external_scan].concurrency` 并发上限，受 `max_external_targets`
+  预算截断并在 `scan.truncated` 显式标记。
+
+## [0.6.0-alpha] - 2026-12-28
+
+### 新增
+
+- **客户外部地址开放端口扫描（P2）**：`PulledTask` 新增可选 `external_addresses` /
+  `external_target_policy`（兼容旧载荷）；`ProbeResult` 新增可选 `external_targets[]`，
+  claim 时按策略给出 `atlas_hint`（`port_scan_enabled=false` + `port_hints`）/
+  `scan_cache`（未过期缓存）/
+  `scan_fresh`（同步有界扫描：TCP connect 握手即断；截断记 `partial`+`truncated`，失败记 `failed`，
+  不写「未暴露」）；P2 的 `results` 为空。
+- 新增 `[external_scan]` 配置（候选端口 `ports`/`profile`、并发、超时、单地址上限、后台周期；
+  无 `enabled` 开关）与 `external_scan` 模块：按 `tenant + ip` 登记/合并地址、扫描缓存 TTL、
+  后台周期扫描（仅扫授权窗口内地址，过期清理）。
+- 任务账本（内存/PG）保存 `external_addresses` / `external_target_policy`（迁移 `0005`）。
+- 只读运维 API 新增 `GET /api/v1/admin/external-scan`（admin bearer；返回配置摘要、地址登记表与
+  扫描缓存，不含 token）。
+
 ## [0.5.1-alpha] - 2026-12-28
 
 ### 修复
