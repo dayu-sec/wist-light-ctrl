@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::external_scan::ExternalTargetPlan;
 use crate::model::{
@@ -94,17 +94,31 @@ async fn probe_external_one(
     let started_at = Utc::now();
     let started = Instant::now();
     let addr = SocketAddr::new(IpAddr::V4(ip), port);
-    let outcome = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => {
-            // 不发送任何应用层数据；连接建立即视为可达，随后关闭。
-            drop(stream);
-            (TargetOutcome::Reachable, None)
-        }
-        Ok(Err(err)) => classify_io_error(&err),
-        Err(_) => (
-            TargetOutcome::Timeout,
-            Some("connect timed out".to_string()),
-        ),
+    // 每个外部探测 socket 绑定独立本地源端口：并发探测多个外部 IP 时，
+    // 不会因复用同一源端口导致 agentd 的本机入站 SYN 无法唯一归属。
+    let (outcome, source_port) = match TcpSocket::new_v4() {
+        Ok(socket) => match socket.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)) {
+            Ok(()) => {
+                let source_port = socket.local_addr().ok().map(|addr| addr.port());
+                match tokio::time::timeout(timeout, socket.connect(addr)).await {
+                    Ok(Ok(stream)) => {
+                        // 不发送任何应用层数据；连接建立即视为可达，随后关闭。
+                        drop(stream);
+                        ((TargetOutcome::Reachable, None), source_port)
+                    }
+                    Ok(Err(err)) => (classify_io_error(&err), source_port),
+                    Err(_) => (
+                        (
+                            TargetOutcome::Timeout,
+                            Some("connect timed out".to_string()),
+                        ),
+                        source_port,
+                    ),
+                }
+            }
+            Err(err) => (classify_io_error(&err), None),
+        },
+        Err(err) => (classify_io_error(&err), None),
     };
     let finished_at = Utc::now();
     (
@@ -116,6 +130,7 @@ async fn probe_external_one(
             outcome: outcome.0,
             latency_ms: started.elapsed().as_millis() as u64,
             detail: outcome.1,
+            source_port,
             started_at,
             finished_at,
         },
@@ -469,6 +484,10 @@ mod tests {
             .expect("closed port result");
         assert_eq!(open_result.outcome, TargetOutcome::Reachable);
         assert_eq!(closed_result.outcome, TargetOutcome::Refused);
+        assert!(
+            open_result.source_port.is_some(),
+            "外部探测应记录绑定到的本地源端口"
+        );
         for result in results {
             assert_eq!(result.proto, Protocol::Tcp);
             assert_eq!(result.family, Family::V4);

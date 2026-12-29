@@ -376,6 +376,9 @@ pub struct ExternalTargetResult {
     pub latency_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// 本次探测使用的本地源端口（每探测 socket 绑定独立本地端口，供 agentd 做 SYN 唯一归属）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
 }
