@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## [0.8.1-alpha] - 2026-12-28
+
+### 修复
+
+- 外部目标探测为每个 socket 绑定独立本地源端口，并在 `ExternalTargetResult` 回传可选
+  `source_port`：并发探测多个外部 IP 时不再复用同一源端口，agentd 可据此把本机入站 SYN
+  唯一归属到对应外部目标（旧 agentd 忽略该字段）。
+
 ## [0.8.0-alpha] - 2026-12-28
 
 ### 新增
