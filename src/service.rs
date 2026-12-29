@@ -20,8 +20,8 @@ use crate::config::{Config, LimitsConfig};
 use crate::external_scan::{ExternalScanManager, ExternalScanSummary};
 use crate::identity::AgentIdentity;
 use crate::model::{
-    BindingClaim, ExternalAddressesSyncTenant, Family, ProbeResult, ProbeTarget, Protocol,
-    PulledTask, VantageKind,
+    BindingClaim, ExternalAddressesSyncTenant, Family, ProbeMarkerClaim, ProbeResult, ProbeTarget,
+    Protocol, PulledTask, VantageKind,
 };
 use crate::probe::{build_result, probe_external_targets, probe_targets, verify_binding};
 use crate::store::{StartOutcome, TaskRecord, TaskStatus, TaskStore};
@@ -197,6 +197,20 @@ fn validate_binding(binding: Option<BindingClaim>) -> Result<Option<BindingClaim
     }
     claim.nonce = nonce;
     Ok(Some(claim))
+}
+
+fn validate_probe_marker(
+    marker: Option<ProbeMarkerClaim>,
+) -> Result<Option<ProbeMarkerClaim>, ServiceError> {
+    let Some(marker) = marker else {
+        return Ok(None);
+    };
+    if marker.ttl_base == 0 {
+        return Err(ServiceError::InvalidInput(
+            "probe_marker.ttl_base must be in 1..=255".into(),
+        ));
+    }
+    Ok(Some(marker))
 }
 
 fn limiter_key(tenant_id: &str, agent_id: &str) -> String {
@@ -470,6 +484,7 @@ impl Service {
         token: &str,
         discovered_ports: &[u16],
         binding: Option<BindingClaim>,
+        probe_marker: Option<ProbeMarkerClaim>,
         observed_ip: IpAddr,
         now: DateTime<Utc>,
     ) -> Result<ProbeResult, ServiceError> {
@@ -482,6 +497,7 @@ impl Service {
             token,
             discovered_ports,
             binding,
+            probe_marker,
             observed_ip,
             now,
         )
@@ -511,6 +527,7 @@ impl Service {
             token,
             discovered_ports,
             binding,
+            None,
             observed_ip,
             now,
         )
@@ -528,6 +545,7 @@ impl Service {
         token: &str,
         discovered_ports: &[u16],
         binding: Option<BindingClaim>,
+        probe_marker: Option<ProbeMarkerClaim>,
         observed_ip: IpAddr,
         now: DateTime<Utc>,
     ) -> Result<ProbeResult, ServiceError> {
@@ -610,6 +628,7 @@ impl Service {
         let targets = claim_targets(discovered_ports, record.max_targets)?;
         // 路径绑定验证参数同样在状态切换前校验（非法则不消耗配额/不置 probing）。
         let binding = validate_binding(binding)?;
+        let probe_marker = validate_probe_marker(probe_marker)?;
 
         {
             let mut rate = self.rate.lock().expect("lock rate");
@@ -666,6 +685,7 @@ impl Service {
                     plans,
                     self.connect_timeout,
                     self.external_scan.config().concurrency,
+                    probe_marker,
                 )
                 .await
             }
@@ -1034,6 +1054,7 @@ kind = "internal"
                 "plt_gw",
                 &[port],
                 None,
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -1047,6 +1068,7 @@ kind = "internal"
                 "plt_gw",
                 &[port],
                 None,
+                None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
             )
@@ -1059,6 +1081,7 @@ kind = "internal"
                 "prb_gw",
                 "plt_gw",
                 &[port],
+                None,
                 None,
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 now,
@@ -1589,6 +1612,117 @@ kind = "internal"
     }
 
     /// P2：认领探测结果带外部地址扫描信息（scan_fresh → cache），hints 模式只给 atlas_hint；
+    #[tokio::test]
+    async fn claim_probe_marker_is_applied_per_target_and_reported() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let cfg = Config::parse(&format!(
+            r#"
+[server]
+listen_addr = "127.0.0.1:19500"
+
+[vantage]
+id = "vantage-test-1"
+
+[external_scan]
+ports = [{open_port}]
+connect_timeout_ms = 200
+"#
+        ))
+        .expect("config");
+        let svc = Service::new(&cfg, Arc::new(MemoryStore::new()));
+        let now = Utc::now();
+        let mut task = pulled("prb_marker", "plt_marker", now);
+        task.external_addresses = vec![
+            serde_json::from_value(serde_json::json!({
+                "ip": "127.0.0.1",
+                "family": "v4",
+                "kind": "eip",
+                "sharing": "dedicated",
+                "port_hints": [open_port]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "ip": "127.0.0.2",
+                "family": "v4",
+                "kind": "eip",
+                "sharing": "dedicated",
+                "port_hints": [open_port]
+            }))
+            .unwrap(),
+        ];
+        let policy = ExternalTargetPolicy {
+            port_scan_enabled: false,
+            ..ExternalTargetPolicy::default()
+        };
+        task.external_target_policy = Some(policy);
+        svc.ingest_center_task(task, now).await.expect("ingest");
+        let identity = AgentIdentity::new("tenant-a", "env-dev", "agent-1");
+        let first = svc
+            .claim_with_identity(
+                &identity,
+                "prb_marker",
+                "plt_marker",
+                &[open_port],
+                None,
+                Some(ProbeMarkerClaim {
+                    ttl_base: 200,
+                    tos_base: 5,
+                }),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect("claim with marker");
+        assert_eq!(first.external_targets.len(), 2);
+        let first_result = &first.external_targets[0].results[0];
+        let second_result = &first.external_targets[1].results[0];
+        let first_marker = first_result.probe_marker.expect("first marker");
+        let second_marker = second_result.probe_marker.expect("second marker");
+        assert_eq!(first_marker.ttl, 200);
+        assert_eq!(second_marker.ttl, 200);
+        assert_ne!(first_marker.tos, second_marker.tos, "逐目标 DSCP 不同");
+        assert!(first_result.source_ip.is_some(), "返回本地源 IP");
+        assert!(first_result.source_port.is_some(), "返回本地源端口");
+
+        // ttl_base=0 在状态切换前拒绝。
+        let mut bad_task = pulled("prb_bad_marker", "plt_bad", now);
+        bad_task.external_addresses = vec![
+            serde_json::from_value(serde_json::json!({
+                "ip": "127.0.0.1", "family": "v4", "kind": "eip", "sharing": "dedicated"
+            }))
+            .unwrap(),
+        ];
+        bad_task.external_target_policy = Some(ExternalTargetPolicy::default());
+        svc.ingest_center_task(bad_task, now)
+            .await
+            .expect("ingest bad");
+        let err = svc
+            .claim_with_identity(
+                &identity,
+                "prb_bad_marker",
+                "plt_bad",
+                &[open_port],
+                None,
+                Some(ProbeMarkerClaim {
+                    ttl_base: 0,
+                    tos_base: 1,
+                }),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+            .await
+            .expect_err("ttl_base 0 rejected");
+        assert!(matches!(err, ServiceError::InvalidInput(_)));
+    }
+
     /// 旧任务（无外部地址）结果不出现 external_targets。
     #[tokio::test]
     async fn claim_includes_external_targets_scans_cache_and_hints() {

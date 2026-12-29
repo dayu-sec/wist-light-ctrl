@@ -253,6 +253,7 @@ async fn claim_task(
             &request.token,
             &request.ports,
             request.binding,
+            request.probe_marker,
             observed_ip,
             Utc::now(),
         )

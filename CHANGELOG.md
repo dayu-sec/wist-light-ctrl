@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## [0.8.2-alpha] - 2026-12-29
+
+### 新增
+
+- `ClaimRequest` 新增可选 `probe_marker { ttl_base, tos_base }`（agentd 下发基准）；
+  外部探测按目标序号派生逐目标唯一 DSCP（`ttl = ttl_base`，`dscp = (tos_base + index) % 63 + 1`），
+  IPv4 探测 socket 设置 `IP_TTL` / `IP_TOS`。
+- `ExternalTargetResult` 回传可选 `source_ip` 与 `probe_marker { ttl, tos }`：
+  agentd 可优先按源 IP+源端口匹配，NAT 改写源元组时用 TTL/DSCP 信标归属。
+- `probe_marker.ttl_base = 0` 在状态切换前拒绝（`invalid input`）。
+
+### 修复
+
+- `source_ip` 改为通过路由选路获取，不再返回 bind 后的 `0.0.0.0`。
+
 ## [0.8.1-alpha] - 2026-12-28
 
 ### 修复

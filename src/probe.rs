@@ -12,8 +12,9 @@ use tokio::net::{TcpSocket, TcpStream};
 
 use crate::external_scan::ExternalTargetPlan;
 use crate::model::{
-    BindingOutcome, BindingResult, ExternalTarget, ExternalTargetResult, Family, ProbeMode,
-    ProbeResult, ProbeTarget, Protocol, TargetOutcome, TargetResult, VantageKind,
+    BindingOutcome, BindingResult, ExternalTarget, ExternalTargetResult, Family, ProbeMarker,
+    ProbeMarkerClaim, ProbeMode, ProbeResult, ProbeTarget, Protocol, TargetOutcome, TargetResult,
+    VantageKind,
 };
 
 /// 对观测源 IP 上的全部目标**并发**做 TCP connect（只握手即断）。
@@ -50,6 +51,7 @@ pub async fn probe_external_targets(
     mut plans: Vec<ExternalTargetPlan>,
     timeout: Duration,
     concurrency: usize,
+    marker_seed: Option<ProbeMarkerClaim>,
 ) -> Vec<ExternalTarget> {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let mut set = tokio::task::JoinSet::new();
@@ -57,6 +59,7 @@ pub async fn probe_external_targets(
         let Ok(ip) = plan.target.ip.trim().parse::<Ipv4Addr>() else {
             continue;
         };
+        let marker = marker_seed.map(|seed| derive_external_marker(seed, index));
         for &port in &plan.ports {
             if port == 0 {
                 continue;
@@ -66,7 +69,7 @@ pub async fn probe_external_targets(
             };
             set.spawn(async move {
                 let _permit = permit;
-                (index, probe_external_one(ip, port, timeout).await)
+                (index, probe_external_one(ip, port, timeout, marker).await)
             });
         }
     }
@@ -86,39 +89,67 @@ pub async fn probe_external_targets(
     plans.into_iter().map(|plan| plan.target).collect()
 }
 
+/// 按目标序号从 agentd 的基准派生该目标的探测信标。
+///
+/// TTL 逐目标相同（受路由递减无法安全编码）；逐目标区分放在 DSCP：
+/// `dscp = (tos_base + index) % 63 + 1`（避开 0），`tos = dscp << 2`（低 2 位 ECN 置 0）。
+pub fn derive_external_marker(seed: ProbeMarkerClaim, target_index: usize) -> ProbeMarker {
+    let dscp = ((usize::from(seed.tos_base) + target_index) % 63) + 1;
+    ProbeMarker {
+        ttl: seed.ttl_base,
+        tos: (dscp as u8) << 2,
+    }
+}
+
+/// 目标地址对应的本地路由源 IP（UDP connect 只做路由选路，不发包）。
+fn local_source_ip(ip: Ipv4Addr) -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket
+        .connect(std::net::SocketAddr::new(IpAddr::V4(ip), 9))
+        .ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
 async fn probe_external_one(
     ip: Ipv4Addr,
     port: u16,
     timeout: Duration,
+    marker: Option<ProbeMarker>,
 ) -> (u16, ExternalTargetResult) {
     let started_at = Utc::now();
     let started = Instant::now();
     let addr = SocketAddr::new(IpAddr::V4(ip), port);
     // 每个外部探测 socket 绑定独立本地源端口：并发探测多个外部 IP 时，
     // 不会因复用同一源端口导致 agentd 的本机入站 SYN 无法唯一归属。
-    let (outcome, source_port) = match TcpSocket::new_v4() {
+    let (outcome, source_port, source_ip, applied_marker) = match TcpSocket::new_v4() {
         Ok(socket) => match socket.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)) {
             Ok(()) => {
-                let source_port = socket.local_addr().ok().map(|addr| addr.port());
-                match tokio::time::timeout(timeout, socket.connect(addr)).await {
+                let local_addr = socket.local_addr().ok();
+                let source_port = local_addr.map(|addr| addr.port());
+                // bind 后 local_addr IP 仍是 0.0.0.0；用路由查得到真正的本地源 IP。
+                let source_ip = local_source_ip(ip).map(|ip| ip.to_string());
+                let applied_marker = marker.filter(|marker| {
+                    let sock = socket2::SockRef::from(&socket);
+                    sock.set_ttl_v4(u32::from(marker.ttl)).is_ok()
+                        && sock.set_tos_v4(u32::from(marker.tos)).is_ok()
+                });
+                let outcome = match tokio::time::timeout(timeout, socket.connect(addr)).await {
                     Ok(Ok(stream)) => {
                         // 不发送任何应用层数据；连接建立即视为可达，随后关闭。
                         drop(stream);
-                        ((TargetOutcome::Reachable, None), source_port)
+                        (TargetOutcome::Reachable, None)
                     }
-                    Ok(Err(err)) => (classify_io_error(&err), source_port),
+                    Ok(Err(err)) => classify_io_error(&err),
                     Err(_) => (
-                        (
-                            TargetOutcome::Timeout,
-                            Some("connect timed out".to_string()),
-                        ),
-                        source_port,
+                        TargetOutcome::Timeout,
+                        Some("connect timed out".to_string()),
                     ),
-                }
+                };
+                (outcome, source_port, source_ip, applied_marker)
             }
-            Err(err) => (classify_io_error(&err), None),
+            Err(err) => (classify_io_error(&err), None, None, None),
         },
-        Err(err) => (classify_io_error(&err), None),
+        Err(err) => (classify_io_error(&err), None, None, None),
     };
     let finished_at = Utc::now();
     (
@@ -131,6 +162,8 @@ async fn probe_external_one(
             latency_ms: started.elapsed().as_millis() as u64,
             detail: outcome.1,
             source_port,
+            source_ip,
+            probe_marker: applied_marker,
             started_at,
             finished_at,
         },
@@ -433,6 +466,26 @@ mod tests {
         assert_eq!(results[1].outcome, TargetOutcome::Refused);
     }
 
+    #[test]
+    fn external_markers_are_unique_per_target() {
+        let seed = ProbeMarkerClaim {
+            ttl_base: 200,
+            tos_base: 5,
+        };
+        let first = derive_external_marker(seed, 0);
+        let second = derive_external_marker(seed, 1);
+        assert_eq!(first.ttl, 200);
+        assert_eq!(second.ttl, 200);
+        assert_ne!(first.tos, second.tos);
+        assert_ne!(first.tos & 0xFC, 0, "DSCP 不能为 0");
+        assert_eq!(first.tos & 0x03, 0, "ECN 位保持 0");
+        // 超过 63 个目标时循环避 0，仍然非 0。
+        for index in 0..128 {
+            let marker = derive_external_marker(seed, index);
+            assert_ne!(marker.tos & 0xFC, 0);
+        }
+    }
+
     /// 外部目标逐端口探测：记录逐目标时间窗、吞吐保持端口顺序、共享并发上限。
     #[tokio::test]
     async fn external_targets_are_probed_with_time_windows() {
@@ -469,7 +522,7 @@ mod tests {
             },
             ports: vec![closed_port, open_port],
         };
-        let probed = probe_external_targets(vec![plan], Duration::from_millis(500), 2).await;
+        let probed = probe_external_targets(vec![plan], Duration::from_millis(500), 2, None).await;
         assert_eq!(probed.len(), 1);
         let results = &probed[0].results;
         assert_eq!(results.len(), 2);
@@ -488,6 +541,13 @@ mod tests {
             open_result.source_port.is_some(),
             "外部探测应记录绑定到的本地源端口"
         );
+        assert!(open_result.source_ip.is_some(), "外部探测应记录本地源 IP");
+        assert_ne!(
+            open_result.source_ip.as_deref(),
+            Some("0.0.0.0"),
+            "源 IP 不能是 bind 后的 0.0.0.0"
+        );
+        assert!(open_result.probe_marker.is_none(), "未下发信标时不带标记");
         for result in results {
             assert_eq!(result.proto, Protocol::Tcp);
             assert_eq!(result.family, Family::V4);
@@ -531,7 +591,7 @@ mod tests {
             make("2001:db8::1", vec![80]),
             make("127.0.0.1", vec![0, open_port]),
         ];
-        let probed = probe_external_targets(plans, Duration::from_millis(500), 2).await;
+        let probed = probe_external_targets(plans, Duration::from_millis(500), 2, None).await;
         assert_eq!(probed.len(), 2, "输出保持输入 order");
         assert_eq!(probed[0].ip, "2001:db8::1");
         assert!(probed[0].results.is_empty(), "非法 IPv4 不伪造结果");

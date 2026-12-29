@@ -99,6 +99,27 @@ pub struct ClaimRequest {
     /// 成功说明“这个源 IP 当前的流量确实能回到 agentd 自身”（仅该端口）。
     #[serde(default)]
     pub binding: Option<BindingClaim>,
+    /// 外部探测信标基准（agentd 生成）：本次任务给每个外部目标分配唯一
+    /// 信标 TTL/DSCP，供 agentd 在 NAT 改写源元组时归属入站 SYN。
+    #[serde(default)]
+    pub probe_marker: Option<ProbeMarkerClaim>,
+}
+
+/// agentd 下发的探测信标基准（`probe_marker`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeMarkerClaim {
+    /// 每个外部探测 socket 的 IP TTL（主机观测值 = ttl_base - hops）。
+    pub ttl_base: u8,
+    /// 逐目标 DSCP 的基准种子（light 按目标序号派生不同 DSCP）。
+    pub tos_base: u8,
+}
+
+/// 实际用于某个外部探测 socket 的信标（随结果回传，供 agentd 匹配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeMarker {
+    pub ttl: u8,
+    pub tos: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -379,6 +400,12 @@ pub struct ExternalTargetResult {
     /// 本次探测使用的本地源端口（每探测 socket 绑定独立本地端口，供 agentd 做 SYN 唯一归属）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_port: Option<u16>,
+    /// 本次探测使用的本地源 IP（NAT 前；供 agentd 做源 IP+端口匹配）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    /// 本次探测使用的信标（TTL/DSCP）；未设置时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_marker: Option<ProbeMarker>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
 }
